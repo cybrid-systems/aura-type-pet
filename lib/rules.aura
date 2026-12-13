@@ -44,9 +44,9 @@
 (define RULES-SEEDED #f)
 
 (define (rules:seed-workspace! expr)
+  ; set-code 本身就会把源码装进 live workspace 并立即可调用；
+  ; 避免 eval-current 在长进程里反复动堆。
   (set-code (string-append "(define rule:active-rule " expr ")\n"))
-  (eval-current)
-  (fiber:sleep 1)
   (set! RULES-SEEDED #t))
 
 (define (rules:install! rules sexpr version decision parent)
@@ -60,7 +60,8 @@
     (if (not (eq? res #t))
       (error (string-append "规则热更新失败（mutate:rebind）: " (format "~a" res)))
       (begin
-        (if RULES-SEEDED (begin (eval-current) (fiber:sleep 1)) #f)
+        ; rebind 本身已经让新的 lambda 生效；重复 eval-current 在 nightly
+        ; 上会偶发损坏堆上的 pair，所以只在首次 set-code 时求值一次。
         (let ((state (rule:active-rule)))
           (if (not (= (hash-ref state "version" -1) version))
             (error "规则热更新后版本没有生效")

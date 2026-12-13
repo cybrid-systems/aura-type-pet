@@ -54,123 +54,82 @@
                      (cons (car (cdr (car xs))) acc))))
           (else (loop (cdr xs) acc)))))
 
-(define (validate:atom? x) (and (hash? x) (string? (hash-ref x "k" #f))))
 (define (validate:sym-name x)
-  (if (and (validate:atom? x) (string=? (hash-ref x "k") "sym"))
-    (hash-ref x "v")
-    #f))
+  (if (symbol? x) (symbol->string x) #f))
 
 (define (validate:value-ok? value kind lo hi)
   (cond
-    ((string=? kind "bool")
-     (and (validate:atom? value) (string=? (hash-ref value "k") "bool")))
+    ((string=? kind "bool") (boolean? value))
     ((string=? kind "int")
-     (and (validate:atom? value)
-          (string=? (hash-ref value "k") "num")
-          (integer? (hash-ref value "v"))
-          (>= (hash-ref value "v") lo)
-          (<= (hash-ref value "v") hi)))
+     (and (number? value)
+          (integer? value)
+          (not (inexact? value))
+          (>= value lo)
+          (<= value hi)))
     ((string=? kind "num")
-     (and (validate:atom? value)
-          (string=? (hash-ref value "k") "num")
-          (number? (hash-ref value "v"))
-          (>= (exact->inexact (hash-ref value "v")) lo)
-          (<= (exact->inexact (hash-ref value "v")) hi)))
+     (and (number? value)
+          (>= (exact->inexact value) lo)
+          (<= (exact->inexact value) hi)))
     (else #f)))
 
-(define (validate:value value)
-  (if (not (validate:atom? value))
-    #f
+(define (validate:value value) value)
+
+(define (validate:form-list? x) (pair? x))
+
+(define (validate:check-slot slot params)
+  ; → #f | 错误字符串
+  (if (not (member slot (validate:slots)))
+    (string-append "不认识的槽: " slot)
+    (let loop ((pks (hash-keys params)) (err #f))
+      (cond
+        (err err)
+        ((null? pks) #f)
+        (else
+         (let* ((param (car pks))
+                (spec (validate:spec slot param)))
+           (cond
+             ((not spec)
+              (loop '() (string-append slot " 里不认识的参数: " param)))
+             ((not (validate:value-ok? (hash-ref params param)
+                        (list-ref spec 2) (list-ref spec 3) (list-ref spec 4)))
+              (loop '() (string-append param " 的值不在允许范围（"
+                                       (format "~a" (list-ref spec 3)) " ~ "
+                                       (format "~a" (list-ref spec 4)) "）")))
+             (else (loop (cdr pks) #f)))))))))
+
+(define (validate:check-slots slots)
+  ; → #{ok, rules} | #{ok:#f,error}
+  (let loop ((sks (hash-keys slots)) (err #f))
     (cond
-      ((string=? (hash-ref value "k") "num") (hash-ref value "v"))
-      ((string=? (hash-ref value "k") "bool") (hash-ref value "v"))
-      (else #f))))
-
-(define (validate:form-list? x)
-  (and (pair? x) (not (validate:atom? x))))
-
-(define (validate:parse-slot slot-form)
-  ; -> #{ok,slot,params,error}
-  (if (not (validate:form-list? slot-form))
-    (hash "ok" #f "error" "槽需要写成 (槽名 (参数 值) ...)")
-    (let ((slot (validate:sym-name (car slot-form))))
-      (cond
-        ((not slot) (hash "ok" #f "error" "槽名必须是小写符号"))
-        ((not (member slot (validate:slots)))
-         (hash "ok" #f "error" (string-append "不认识的槽: " slot)))
-        (else
-          (let loop ((forms (cdr slot-form)) (params (hash)) (err #f))
-            (cond
-              (err (hash "ok" #f "error" err))
-              ((null? forms)
-               (hash "ok" #t "slot" slot "params" params))
-              ((not (and (validate:form-list? (car forms))
-                         (= (length (car forms)) 2)))
-               (hash "ok" #f "error" (string-append slot " 里的参数需要写成 (参数 值)")))
-              (else
-               (let* ((pform (car forms))
-                      (param (validate:sym-name (car pform)))
-                      (value (car (cdr pform))))
+      (err (hash "ok" #f "error" err))
+      ((null? sks)
+       (let ((missing
+               (let loop2 ((specs evo:specs) (acc (list)))
                  (cond
-                   ((not param)
-                    (hash "ok" #f "error" "参数名必须是小写符号"))
-                   ((not (member param (validate:slot-params slot)))
-                    (hash "ok" #f "error" (string-append slot " 里不认识的参数: " param)))
-                   ((member param (hash-keys params))
-                    (hash "ok" #f "error" (string-append "参数重复: " param)))
+                   ((null? specs) (reverse acc))
                    (else
-                     (let ((spec (validate:spec slot param)))
-                       (if (not (validate:value-ok? value
-                                  (list-ref spec 2) (list-ref spec 3) (list-ref spec 4)))
-                         (hash "ok" #f
-                               "error" (string-append param " 的值不在允许范围（"
-                                                       (format "~a" (list-ref spec 3)) " ~ "
-                                                       (format "~a" (list-ref spec 4)) "）"))
-                         (begin
-                           (hash-set! params param (validate:value value))
-                           (loop (cdr forms) params #f)))))))))))))))
-
-(define (validate:parse-ast ast)
-  (if (not (and (pair? ast) (string=? (validate:sym-name (car ast)) "rules")))
-    (hash "ok" #f "error" "规则必须写成 (rules (槽 (参数 值) ...) ...)")
-    (let loop ((forms (cdr ast)) (rules (hash)) (err #f))
-      (cond
-        (err (hash "ok" #f "error" err))
-        ((null? forms)
-         ; 完整性：每个槽、每个参数都必须出现
-         (let ((missing
-                 (let loop2 ((specs evo:specs) (acc (list)))
-                   (if (null? specs) (reverse acc)
-                       (let* ((spec (car specs))
-                              (slot (car spec))
-                              (param (car (cdr spec)))
-                              (slot-h (hash-ref rules slot #f)))
-                         (if (or (not (hash? slot-h))
-                                 (not (member param (hash-keys slot-h))))
-                           (loop2 (cdr specs) (cons (string-append slot "." param) acc))
-                           (loop2 (cdr specs) acc)))))))
-           (if (pair? missing)
-             (hash "ok" #f "error" (string-append "规则缺少参数: "
-                                                  (string-join missing ", ")))
-             (hash "ok" #t "rules" rules))))
-        ((not (validate:form-list? (car forms)))
-         (loop (cdr forms) rules "槽需要写成 (槽名 (参数 值) ...)"))
-        (else
-          (let* ((slot (validate:sym-name (car (car forms))))
-                 (parsed (validate:parse-slot (car forms))))
-            (if (not (hash-ref parsed "ok" #f))
-              (loop '() rules (hash-ref parsed "error" "规则格式错误"))
-              (if (hash-ref rules slot #f)
-                (loop (cdr forms) rules (string-append "槽重复: " slot))
-                (begin
-                  (hash-set! rules slot (hash-ref parsed "params"))
-                  (loop (cdr forms) rules #f))))))))))
+                     (let* ((spec (car specs))
+                            (slot (car spec))
+                            (param (car (cdr spec)))
+                            (sh (hash-ref slots slot #f)))
+                       (if (or (not (hash? sh))
+                               (not (member param (hash-keys sh))))
+                         (loop2 (cdr specs) (cons (string-append slot "." param) acc))
+                         (loop2 (cdr specs) acc))))))))
+         (if (pair? missing)
+           (hash "ok" #f "error" (string-append "规则缺少参数: "
+                                                (string-join missing ", ")))
+           (hash "ok" #t "rules" slots))))
+      (else
+       (let* ((slot (car sks))
+              (err2 (validate:check-slot slot (hash-ref slots slot (hash)))))
+         (loop (cdr sks) err2))))))
 
 (define (validate:text text)
   (let ((p (sexpr:parse text)))
     (if (not (hash-ref p "ok" #f))
       (hash "ok" #f "error" (hash-ref p "error" "解析失败"))
-      (let ((v (validate:parse-ast (hash-ref p "ast"))))
+      (let ((v (validate:check-slots (hash-ref p "slots" (hash)))))
         (if (hash-ref v "ok" #f)
           (hash "ok" #t "rules" (hash-ref v "rules") "sexpr" text)
           v)))))

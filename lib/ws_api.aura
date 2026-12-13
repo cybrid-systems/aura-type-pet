@@ -16,8 +16,11 @@
 (require "lib/evo/engine")
 
 (define (ws:send-json! conn value)
-  (ws:send! conn (json-encode value))
-  value)
+  (let ((r (ws:send! conn (json-encode value))))
+    (if (not r)
+      (begin (display (string-append "WS send failed: " (hash-ref value "type" "?"))) (newline))
+      #f)
+    value))
 
 (define (ws:error! conn msg)
   (ws:send-json! conn (hash "type" "error" "error" msg)))
@@ -84,7 +87,12 @@
     (ws:on-open! s (lambda (conn req)
                      (ws:send-json! conn (hash "type" "ready"
                                               "server" "aura-type-pet"))))
-    (ws:on-message! s (lambda (conn text) (try (ws:dispatch conn text) (catch (e) (ws:error! conn (format "~a" e))))))
+    (ws:on-message! s (lambda (conn text)
+                               (try (ws:dispatch conn text)
+                                    (catch (e)
+                                      (display (string-append "WS 消息处理错误: " (format "~a" e)))
+                                      (newline)
+                                      (ws:error! conn (format "~a" e))))))
     (ws:on-close! s (lambda (conn code reason) #t))
     (ws:start! s)
     s))

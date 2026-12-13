@@ -1,17 +1,17 @@
-;; lib/evo/sexpr.aura — 受限 S 表达式解析器。
+;; lib/evo/sexpr.aura — 规则文本的扁平扫描器。
 ;;
-;; 只做数据解析：不 eval、不认识函数调用、不做宏展开。字符串/符号/数字/布尔
-;; 都是数据；白名单校验在 lib/evo/validate.aura 里完成。
+;; 活规则的语法固定为：
+;;   (rules (槽 (参数 值) ...) ...)
+;; 所以我们不做通用 S 表达式 AST，而是用线性扫描直接读出
+;; #{ok, slots: #{槽 -> #{参数 -> 值}}}；没有嵌套列表、没有 reader 宏，
+;; 也不 eval。任何额外的嵌套/字符串/lambda 都会在语法层被拒绝。
 ;;
-;; 限制（超限直接拒绝，解析器不递归爆栈）：
-;;   文本 ≤ 4096 字符、嵌套 ≤ 12 层、节点 ≤ 400。
+;; 限制：文本 ≤ 4096 字符；语法本身最多三层括号，因此天然受深度约束。
 
 (require "std/string" all:)
 (require "std/list" all:)
 
 (define MAX-TEXT 4096)
-(define MAX-DEPTH 12)
-(define MAX-NODES 400)
 
 (define (sexpr:ws? c)
   (or (= c 32) (= c 9) (= c 10) (= c 13)))
@@ -19,92 +19,136 @@
 (define (sexpr:delim? c)
   (or (sexpr:ws? c) (= c 40) (= c 41) (= c 59) (= c 34)))
 
-;; token: #{k:"(", ")", "atom" "string", v:...}
-(define (sexpr:tokenize text)
+(define (sexpr:allowed-char? c)
+  (or (and (>= c 65) (<= c 90))
+      (and (>= c 97) (<= c 122))
+      (and (>= c 48) (<= c 57))
+      (= c 40) (= c 41)
+      (= c 32) (= c 9) (= c 10) (= c 13)
+      (= c 59) (= c 45) (= c 46) (= c 95) (= c 35)))
+
+(define (sexpr:scan text)
   (let ((n (string-length text)))
-    (let loop ((i 0) (tokens (list)))
-      (if (>= i n)
-        (reverse tokens)
-        (let* ((c (string-ref text i)))
-          (cond
-            ((sexpr:ws? c) (loop (+ i 1) tokens))
-            ((= c 59) ; ; 注释到行尾
-             (let skip ((j i))
-               (if (or (>= j n) (= (string-ref text j) 10))
-                 (loop j tokens)
-                 (skip (+ j 1)))))
-            ((= c 40) (loop (+ i 1) (cons (hash "k" "(") tokens)))
-            ((= c 41) (loop (+ i 1) (cons (hash "k" ")") tokens)))
-            ((= c 34)
-             (let read ((j (+ i 1)) (acc (list)))
-               (if (>= j n)
-                 (error "字符串没有结束引号")
-                 (if (= (string-ref text j) 34)
-                   (loop (+ j 1) (cons (hash "k" "string"
-                                             "v" (list->string (reverse acc))) tokens))
-                   (read (+ j 1) (cons (string-ref text j) acc))))))
-            (else
-             (let read ((j i) (acc (list)))
-               (if (or (>= j n) (sexpr:delim? (string-ref text j)))
-                 (let ((s (list->string (reverse acc))))
-                   (if (string=? s "")
-                     (error (string-append "无法识别的字符: " (list->string (list c))))
-                     (loop j (cons (hash "k" "atom" "v" s) tokens))))
-                 (read (+ j 1) (cons (string-ref text j) acc)))))))))))
-
-(define (sexpr:atom-token s)
-  (cond
-    ((string=? s "#t") (hash "k" "bool" "v" #t))
-    ((string=? s "#f") (hash "k" "bool" "v" #f))
-    (else
-      (let ((num (try (string->number s) (catch (e) #f))))
-        (if (number? num)
-          (hash "k" "num" "v" num)
-          (hash "k" "sym" "v" s))))))
-
-(define (sexpr:parse-tokens tokens)
-  (let ((pos 0)
-        (nodes 0))
-    (define (next) (list-ref tokens pos))
-    (define (at-end?) (>= pos (length tokens)))
-    (define (parse depth)
-      (if (> depth MAX-DEPTH)
-        (error (string-append "嵌套太深（最多 " (number->string MAX-DEPTH) " 层）"))
-        (if (at-end?)
-          (error "表达式没有结束")
-          (let ((tok (next)))
-            (set! nodes (+ nodes 1))
-            (if (> nodes MAX-NODES)
-              (error (string-append "节点太多（最多 " (number->string MAX-NODES) " 个）")))
+    (let loop ((i 0))
+      (if (>= i n) #t
+          (let ((c (string-ref text i)))
             (cond
-              ((string=? (hash-ref tok "k") "(")
-               (set! pos (+ pos 1))
-               (let loop ((items (list)))
-                 (if (at-end?)
-                   (error "缺少右括号")
-                   (if (string=? (hash-ref (next) "k") ")")
-                     (begin (set! pos (+ pos 1)) (reverse items))
-                     (loop (cons (parse (+ depth 1)) items))))))
-              ((string=? (hash-ref tok "k") ")")
-               (error "多了一个右括号"))
-              ((string=? (hash-ref tok "k") "atom")
-               (set! pos (+ pos 1))
-               (sexpr:atom-token (hash-ref tok "v")))
-              ((string=? (hash-ref tok "k") "string")
-               (set! pos (+ pos 1))
-               (hash "k" "string" "v" (hash-ref tok "v" "")))
-              (else (error "解析器内部错误")))))))
-    (let ((ast (parse 0)))
-      (if (not (at-end?))
-        (error "表达式后面还有多余内容")
-        (hash "ok" #t "ast" ast "nodes" nodes)))))
+              ((= c 59)
+               (let skip ((j (+ i 1)))
+                 (if (or (>= j n) (= (string-ref text j) 10))
+                   (loop j)
+                   (skip (+ j 1)))))
+              ((not (sexpr:allowed-char? c))
+               (string-append "不允许的字符: " (list->string (list c))))
+              (else (loop (+ i 1)))))))))
 
+(define (sexpr:skip text n i)
+  (cond
+    ((>= i n) i)
+    ((sexpr:ws? (string-ref text i)) (sexpr:skip text n (+ i 1)))
+    ((= (string-ref text i) 59)
+     (let loop ((j (+ i 1)))
+       (cond ((>= j n) j)
+             ((= (string-ref text j) 10) (sexpr:skip text n (+ j 1)))
+             (else (loop (+ j 1))))))
+    (else i)))
+
+;; → (list token next) ；token 不含括号/空白/分号
+(define (sexpr:token text n i)
+  (let loop ((j i))
+    (if (or (>= j n) (sexpr:delim? (string-ref text j)))
+      (if (= i j)
+        (list "" i)
+        (list (substring text i j) j))
+      (loop (+ j 1)))))
+
+(define (sexpr:value-of token)
+  ; → (list #t value) | (list #f)
+  (cond
+    ((string=? token "#t") (list #t #t))
+    ((string=? token "#f") (list #t #f))
+    (else
+      (let ((num (try (string->number token) (catch (e) #f))))
+        (if (number? num) (list #t num) (list #f))))))
+
+(define (sexpr:expect-open text n i where)
+  (let ((j (sexpr:skip text n i)))
+    (if (or (>= j n) (not (= (string-ref text j) 40)))
+      (error (string-append where " 需要左括号"))
+      (+ j 1))))
+
+(define (sexpr:expect-close text n i where)
+  (let ((j (sexpr:skip text n i)))
+    (if (or (>= j n) (not (= (string-ref text j) 41)))
+      (error (string-append where " 缺少右括号"))
+      (+ j 1))))
+
+;; slots: hash of slot -> hash of param -> value
 (define (sexpr:parse text)
   (cond
     ((not (string? text)) (hash "ok" #f "error" "规则需要是文本"))
     ((> (string-length text) MAX-TEXT)
      (hash "ok" #f "error" (string-append "规则文本太长（最多 " (number->string MAX-TEXT) " 字符）")))
     (else
-      (try
-        (sexpr:parse-tokens (sexpr:tokenize text))
-        (catch (e) (hash "ok" #f "error" (format "~a" e)))))))
+      (let ((scan (sexpr:scan text)))
+        (if (not (eq? scan #t))
+          (hash "ok" #f "error" scan)
+          (try
+            (let* ((n (string-length text))
+                   (i0 (sexpr:expect-open text n 0 "规则"))
+                   (head (sexpr:token text n (sexpr:skip text n i0))))
+              (if (not (string=? (car head) "rules"))
+                (hash "ok" #f "error" "规则必须写成 (rules ...)")
+                (sexpr:parse-slots text n (sexpr:skip text n (car (cdr head))) (hash))))
+            (catch (e) (hash "ok" #f "error" (format "~a" e)))))))))
+
+(define (sexpr:parse-slots text n i slots)
+  (let ((j (sexpr:skip text n i)))
+    (cond
+      ((>= j n) (error "规则缺少右括号"))
+      ((= (string-ref text j) 41)
+       (let ((tail (sexpr:skip text n (+ j 1))))
+         (if (< tail n)
+           (error "规则后面还有多余内容")
+           (hash "ok" #t "slots" slots))))
+      (else
+       (let* ((start (sexpr:expect-open text n j "槽"))
+              (slot-t (sexpr:token text n (sexpr:skip text n start)))
+              (slot (car slot-t))
+              (after-slot (car (cdr slot-t))))
+         (cond
+           ((string=? slot "") (error "槽名不能为空"))
+           ((member slot (hash-keys slots))
+            (error (string-append "槽重复: " slot)))
+           (else
+             (let ((r (sexpr:parse-params text n after-slot slot (hash))))
+               (sexpr:parse-slots text n (car r)
+                                  (hash-set slots slot (car (cdr r))))))))))))
+
+(define (sexpr:parse-params text n i slot params)
+  (let ((j (sexpr:skip text n i)))
+    (cond
+      ((>= j n) (error (string-append slot " 缺少右括号")))
+      ((= (string-ref text j) 41)
+       (list (+ j 1) params))
+      (else
+       (let* ((start (sexpr:expect-open text n j (string-append slot " 里的参数")))
+              (pt (sexpr:token text n (sexpr:skip text n start)))
+              (param (car pt))
+              (after-param (sexpr:skip text n (car (cdr pt))))
+              (vt (sexpr:token text n after-param))
+              (value-text (car vt))
+              (after-value (car (cdr vt))))
+         (cond
+           ((string=? param "") (error "参数名不能为空"))
+           ((string=? value-text "") (error (string-append param " 缺少值")))
+           ((member param (hash-keys params))
+            (error (string-append "参数重复: " param)))
+           (else
+             (let ((vr (sexpr:value-of value-text)))
+               (if (not (car vr))
+                 (error (string-append param " 的值必须是非负数字或 #t/#f"))
+                 (let ((next (sexpr:expect-close text n after-value
+                                                 (string-append param " 的值"))))
+                   (sexpr:parse-params text n next slot
+                                       (hash-set params param (car (cdr vr))))))))))))))
