@@ -203,4 +203,30 @@
                   (else #f)))
           #t)
 
+
+(t-group "parent-tune")
+(fresh! "evo_parent.sqlite")
+(profile:stage-set! 3 5)
+(let ((res (evo:apply-parent! (list "g" "h") 0.5)))
+  (t-check "ok" (hash-ref res "ok") #t)
+  (t-true "version-bumped" (> (rules:version) 1))
+  (t-true "new-key-share-up" (> (rules:param "spawn-policy" "new-key-share" 0) 0.25))
+  (let ((settings (hash-ref (profile:profile) "settings" (hash))))
+    (t-check "focus-saved" (hash-ref settings "focus_keys") (list "g" "h"))
+    (t-check "speed-saved" (hash-ref settings "max_speed") 0.5))
+  (t-true "parent-log"
+            (let loop ((xs (store:log-list 5)))
+              (cond ((null? xs) #f)
+                    ((string=? (hash-ref (car xs) "reason" "") "parent-tune") #t)
+                    (else (loop (cdr xs)))))))
+
+(t-group "parent-speed-cap")
+(fresh! "evo_parent_speed.sqlite")
+(profile:stage-set! 3 5)
+(let ((fast (render:rules (evo:with-param (rules:current) "speed" "base" 0.65))))
+  (evo:force-apply! fast "test-fast"))
+(let ((res (evo:apply-parent! (list) 0.5)))
+  (t-check "ok" (hash-ref res "ok") #t)
+  (t-true "base-capped" (<= (exact->inexact (rules:param "speed" "base" 0.65)) 0.5)))
+
 (t-done "evo_test.aura")

@@ -183,6 +183,156 @@
            (util:json-ok (hash "messages" (game:boss-event! body))))
           (else (util:json-error "不认识的游戏命令")))))))
 
+
+;; ── 家长角落 ─────────────────────────────────────────────────
+
+(define (http:parent-overview req)
+  (let* ((p (profile:profile))
+         (sum (store:rounds-summary))
+         (stage (hash-ref p "stage" 1))
+         (st (curriculum:stage stage))
+         (ends (store:recent-rounds 12))
+         (trend (map (lambda (r)
+                       (let* ((h (hash-ref r "hits" 0))
+                              (m (hash-ref r "misses" 0))
+                              (n (+ h m)))
+                         (hash "round_id" (hash-ref r "id" 0)
+                               "accuracy" (if (= n 0) 0.0
+                                              (/ (* 1.0 h) n))
+                               "hits" h "misses" m)))
+                     (reverse ends))))
+    (util:json-ok
+      (hash "ok" #t
+            "stage" stage
+            "batch" (hash-ref p "batch" 1)
+            "stage_name" (hash-ref st "name")
+            "rounds" (hash-ref sum "rounds" 0)
+            "boss_wins" (hash-ref sum "boss_wins" 0)
+            "total_ms" (hash-ref sum "total_ms" 0)
+            "stickers" (store:sticker-list)
+            "rules_version" (rules:version)
+            "settings" (hash-ref p "settings" (hash))
+            "speed_min" (hash-ref st "speed-min" 0.1)
+            "speed_max" (hash-ref st "speed-max" 1.0)
+            "weak_keys" (profile:weak-keys)
+            "balance" (util:round3 (profile:balance))
+            "trend" trend))))
+
+(define (http:parent-heatmap req)
+  (let* ((p (profile:profile))
+         (unlocked (profile:keys))
+         (stats (profile:stats-json))
+         (rows (map (lambda (k)
+                      (let ((row (hash-ref stats k (hash))))
+                        (hash "key" k
+                              "unlocked" (if (member k unlocked) #t #f)
+                              "attempts" (hash-ref row "attempts" 0)
+                              "hits" (hash-ref row "hits" 0)
+                              "accuracy" (hash-ref row "accuracy" 0.0)
+                              "rt_ms" (hash-ref row "rt_ms" 0.0)
+                              "mastery" (hash-ref row "mastery" 0.0)
+                              "weak" (hash-ref row "weak" #f)
+                              "finger" (hash-ref row "finger" "")
+                              "hand" (hash-ref row "hand" ""))))
+                    (curriculum:all-keys))))
+    (util:json-ok
+      (hash "ok" #t "keys" rows "unlocked" unlocked
+            "balance" (util:round3 (profile:balance))
+            "weak_keys" (profile:weak-keys)))))
+
+(define (http:parent-confusions req)
+  (util:json-ok
+    (hash "ok" #t "confusions" (profile:confusion-pairs))))
+
+(define (http:parent-evo-log req)
+  (let ((limit (util:clamp (http:query-int req "limit" 60) 1 300)))
+    (util:json-ok
+      (hash "ok" #t
+            "log"
+            (map (lambda (r)
+                   (let ((decision (hash-ref r "decision" ""))
+                         (reason (hash-ref r "reason" "")))
+                     (hash "id" (hash-ref r "id" 0)
+                           "ts_ms" (hash-ref r "ts_ms" 0)
+                           "kind" (cond ((string=? decision "ROLLBACK") "rollback")
+                                        ((string=? reason "parent-tune") "parent")
+                                        (else "auto"))
+                           "decision" decision
+                           "plain_text" (hash-ref r "plain_text" "")
+                           "reason" reason
+                           "old_version" (hash-ref r "old_version" #f)
+                           "new_version" (hash-ref r "new_version" #f)
+                           "evidence" (let ((e (try (json-parse (hash-ref r "evidence_json" "{}"))
+                                                    (catch (x) (hash)))))
+                                        (if (hash? e) e (hash))))))
+                 (store:log-list limit))))))
+
+(define (http:focus-keys body settings unlocked)
+  ; → ("ok" list) | ("error" msg)
+  (let ((raw (hash-ref body "focus_keys" 'missing)))
+    (cond
+      ((eq? raw 'missing)
+       (let ((old (hash-ref settings "focus_keys" '())))
+         (list "ok" (if (pair? old) old '()))))
+      ((not (or (null? raw) (pair? raw)))
+       (list "error" "重点字母需要是数组"))
+      ((> (length raw) 5)
+       (list "error" "重点字母最多选 5 个"))
+      (else
+        (let loop ((xs raw) (seen (list)))
+          (cond
+            ((null? xs) (list "ok" raw))
+            ((not (string? (car xs))) (list "error" "重点字母只能是小写字母"))
+            ((not (member (car xs) unlocked))
+             (list "error" (string-append (car xs) " 还没解锁，先玩到那里吧")))
+            ((member (car xs) seen) (list "error" "重点字母不能重复"))
+            (else (loop (cdr xs) (cons (car xs) seen)))))))))
+
+(define (http:max-speed body settings lo hi)
+  ; → ("ok" number) | ("error" msg)
+  (let ((raw (hash-ref body "max_speed" 'missing)))
+    (cond
+      ((eq? raw 'missing)
+       (list "ok" (util:clamp (exact->inexact (hash-ref settings "max_speed" 1.0)) lo hi)))
+      ((not (number? raw)) (list "error" "最高速度需要是数字"))
+      ((or (< (exact->inexact raw) lo) (> (exact->inexact raw) hi))
+       (list "error" (string-append "最高速度需要在当前阶段范围 "
+                                    (format "~a" lo) " ~ " (format "~a" hi) " 之间")))
+      (else (list "ok" (exact->inexact raw))))))
+
+(define (http:parent-tune req)
+  (let ((body (util:parse-body req)))
+    (if (not (hash? body))
+      (util:json-error "请求需要 JSON 对象")
+      (let* ((p (profile:profile))
+             (stage (hash-ref p "stage" 1))
+             (st (curriculum:stage stage))
+             (lo (exact->inexact (hash-ref st "speed-min" 0.1)))
+             (hi (exact->inexact (hash-ref st "speed-max" 1.0)))
+             (settings (hash-ref p "settings" (hash)))
+             (fr (http:focus-keys body settings (profile:keys)))
+             (sr (http:max-speed body settings lo hi)))
+        (cond
+          ((string=? (car fr) "error") (util:json-error (car (cdr fr))))
+          ((string=? (car sr) "error") (util:json-error (car (cdr sr))))
+          (else
+            (let* ((focus (car (cdr fr)))
+                   (speed (car (cdr sr)))
+                   (res (evo:apply-parent! focus speed)))
+              (if (hash-ref res "ok" #f)
+                (util:json-ok (hash "ok" #t
+                                    "version" (hash-ref res "version")
+                                    "plain_text" (hash-ref res "plain_text" "")
+                                    "rules" (hash-ref res "rules")
+                                    "settings" (hash-ref (profile:profile) "settings" (hash))))
+                (util:json-error (hash-ref res "error" "调整失败") 409)))))))))
+
+(define (http:parent-rollback req)
+  (let ((res (evo:rollback! "parent-rollback")))
+    (if (hash-ref res "ok" #f)
+      (util:json-ok res)
+      (util:json-error (hash-ref res "error" "没有上一版可以恢复") 409))))
+
 (define (http:round-latest req)
   (util:json-ok (game:latest-state)))
 
@@ -258,6 +408,12 @@
     (webhook:route! s "/api/round/state" (list "GET") http:round-state)
     (webhook:route! s "/api/round/latest" (list "GET") http:round-latest)
     (webhook:route! s "/api/game/command" (list "POST") http:game-command (hash "public" #t))
+    (webhook:route! s "/api/parent/overview" (list "GET") http:parent-overview)
+    (webhook:route! s "/api/parent/heatmap" (list "GET") http:parent-heatmap)
+    (webhook:route! s "/api/parent/confusions" (list "GET") http:parent-confusions)
+    (webhook:route! s "/api/parent/evo-log" (list "GET") http:parent-evo-log)
+    (webhook:route! s "/api/parent/tune" (list "POST") http:parent-tune (hash "public" #t))
+    (webhook:route! s "/api/parent/rollback" (list "POST") http:parent-rollback (hash "public" #t))
     (webhook:route! s "/api/rules/rollback" (list "POST") http:rules-rollback (hash "public" #t))
     (webhook:route! s "/api/rules/apply" (list "POST") http:rules-apply (hash "public" #t))
     (webhook:route! s "/api/rules/validate" (list "POST") http:rules-validate (hash "public" #t))

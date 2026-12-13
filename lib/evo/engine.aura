@@ -324,6 +324,60 @@
          (prev (store:rule-previous current)))
     (evo:rollback-to! (if (hash? prev) (hash-ref prev "version" #f) #f) reason)))
 
+;; 家长微调：重点字母 + 最高速度。先白名单，再影子回放，最后 rebind。
+;; 返回 #{ok,version,rules} 或 #{ok:#f,error}；失败时不改设置、不改规则。
+(define (evo:apply-parent! focus-keys max-speed)
+  (let* ((p (profile:profile))
+         (stage (hash-ref p "stage" 1))
+         (rules (rules:current))
+         (bounds (evo:speed-bounds stage))
+         (lo (car bounds))
+         (hi (car (cdr bounds)))
+         (speed-ok (and (number? max-speed) (>= max-speed lo) (<= max-speed hi)))
+         (base (exact->inexact (evo:param rules "speed" "base" 0.35)))
+         (wanted (if speed-ok (min base (exact->inexact max-speed)) base))
+         (new-base (util:clamp wanted lo hi))
+         (share (exact->inexact (evo:param rules "spawn-policy" "new-key-share" 0.25)))
+         (new-share (if (pair? focus-keys)
+                      (util:clamp (+ share 0.05) 0.0 0.5)
+                      share))
+         (cand (evo:with-param
+                 (evo:with-param rules "speed" "base" (util:round3 new-base))
+                 "spawn-policy" "new-key-share" (util:round3 new-share)))
+         (text (render:rules cand))
+         (check (validate:text text)))
+    (cond
+      ((not (hash-ref check "ok" #f))
+       (hash "ok" #f "error" (hash-ref check "error" "家长设置没有通过检查")))
+      (else
+       (let* ((stats (hash "events" (profile:recent)
+                           "weak_keys" (profile:weak-keys)
+                           "stage" stage "profile" p))
+              (shadow (shadow:accept? rules cand stats)))
+         (if (not (hash-ref shadow "ok" #f))
+           (hash "ok" #f "error" "这次调整可能让难度更不合适，先保持原样。")
+           (let* ((keys-text (if (pair? focus-keys)
+                               (string-join (map string-upcase focus-keys) "、")
+                               "原来的字母"))
+                  (speed-text (if speed-ok (util:round3 max-speed) "原来的速度"))
+                  (plain (string-append "家长把 " keys-text
+                                        " 设为重点，最高速度调到 "
+                                        (format "~a" speed-text) "。"))
+                  (res (evo:install-and-record!
+                         (hash-ref check "rules") plain "parent-tune"
+                         (hash "focus_keys" focus-keys "max_speed" max-speed
+                               "shadow" shadow)
+                         "KEEP" #f)))
+             (if (hash-ref res "applied" #f)
+               (begin
+                 (let ((settings (hash-ref p "settings" (hash))))
+                   (hash-set! settings "focus_keys" focus-keys)
+                   (hash-set! settings "max_speed" max-speed)
+                   (profile:settings-set! settings))
+                 (hash "ok" #t "version" (hash-ref res "version")
+                       "rules" (rules:current) "plain_text" plain))
+               (hash "ok" #f "error" "规则没有生效")))))))))
+
 ;; 实验入口（本地测试/家长面板）：跳过影子回放，但仍过白名单；
 ;; 生效后进入观察窗口，变差会自动回滚。
 (define (evo:force-apply! text reason)

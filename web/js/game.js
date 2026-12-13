@@ -236,6 +236,8 @@
       this.boss = null;
       this.bossHits = 0;
       this.endAttempts = 0;
+      this.parentOpen = false;
+      this.roundPausedAt = 0;
       this.lastReward = null;
       this.lastSummaryRound = null;
       window.clearTimeout(this.waveEndTimer);
@@ -399,7 +401,23 @@
       this.combo = 0;
     }
 
+    setParentOpen(open) {
+      if (open && !this.parentOpen) {
+        this.parentOpen = true;
+        this.roundPausedAt = Date.now();
+      } else if (!open && this.parentOpen) {
+        this.parentOpen = false;
+        if (this.roundPausedAt && this.roundStart) {
+          this.roundStart += Date.now() - this.roundPausedAt;
+        }
+        this.roundPausedAt = 0;
+      }
+    }
+
     onKeyDown(e) {
+      const gateOpen = !TP.$('#parent-screen').classList.contains('hidden') ||
+                       !TP.$('#parent-gate').classList.contains('hidden');
+      if (gateOpen) return;
       if (!this.playing && !this.inBoss) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       let key = null;
@@ -746,12 +764,13 @@
     loop() {
       const frame = (now) => {
         this.scene.setBottomInset(this.keyboard.H + 26);
-        this.scene.update(now);
+        if (!this.parentOpen) {
+          this.scene.update(now);
+          this.keyboard.update(this.scene, this.combo);
+        }
         this.scene.draw(now);
-        this.keyboard.update(this.scene, this.combo);
-        if (this.inBoss) this.keyboard.draw(now);
-        else this.keyboard.draw(now);
-        if (this.playing && this.roundStart) {
+        this.keyboard.draw(now);
+        if (!this.parentOpen && this.playing && this.roundStart) {
           TP.$('#round-timer').textContent = TP.formatTime(Date.now() - this.roundStart);
           this.updateRoundProgress();
         }

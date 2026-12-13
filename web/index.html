@@ -45,6 +45,7 @@
     <div id="hint" class="hint" role="status" aria-live="polite"></div>
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
     <div id="conn" class="conn hidden">稍等一下下，泡泡马上回来～</div>
+    <button id="parent-entry" class="parent-entry" type="button" aria-label="家长角落">家长</button>
 
     <section id="start-screen" class="overlay">
       <div class="panel start-panel">
@@ -54,8 +55,75 @@
         <div class="start-actions">
           <button id="start-btn" class="big" type="button">开始冒险</button>
           <button id="map-btn2" class="pill" type="button">看看关卡地图</button>
+          <button id="parent-start" class="pill" type="button">家长角落</button>
         </div>
         <p class="tip">按键盘上的字母键，或用手指点下面的彩色键盘；按错了也没关系，宠物会等你。</p>
+      </div>
+    </section>
+
+    <section id="parent-gate" class="overlay hidden">
+      <div class="panel gate-panel">
+        <h2>家长小门</h2>
+        <p class="sub">答一道小算术题，或者长按角落的“家长”3 秒。</p>
+        <p id="gate-question" class="gate-question">3 + 4 = ?</p>
+        <input id="gate-answer" class="gate-input" type="number" inputmode="numeric" autocomplete="off" aria-label="答案">
+        <div class="summary-actions">
+          <button id="gate-submit" class="big" type="button">进去看看</button>
+          <button id="gate-cancel" class="pill" type="button">先不进去</button>
+        </div>
+        <p id="gate-error" class="gate-error"></p>
+      </div>
+    </section>
+
+    <section id="parent-screen" class="overlay hidden">
+      <div class="panel parent-panel">
+        <header class="parent-head">
+          <div>
+            <h2>家长角落</h2>
+            <p class="sub">看看孩子练得怎么样，也可以温和地调整一点点。</p>
+          </div>
+          <button id="parent-close" class="pill" type="button">收起</button>
+        </header>
+
+        <div id="parent-overview" class="parent-cards"></div>
+
+        <section class="parent-section">
+          <h3>最近一局的命中率</h3>
+          <div id="parent-trend" class="trend"></div>
+        </section>
+
+        <section class="parent-section">
+          <h3>26 键熟练度</h3>
+          <p id="parent-balance" class="sub small"></p>
+          <div id="parent-heatmap" class="heatmap"></div>
+          <div id="parent-key-detail" class="key-detail">点一个字母看看它的表现。</div>
+        </section>
+
+        <section class="parent-section">
+          <h3>容易按混的键</h3>
+          <div id="parent-confusions" class="confusions"></div>
+        </section>
+
+        <section class="parent-section">
+          <h3>温柔地调整</h3>
+          <p class="sub small">重点字母最多 5 个；最高速度不会超过当前阶段的上限。</p>
+          <div id="parent-focus" class="focus-grid"></div>
+          <label class="speed-row">最高速度
+            <input id="parent-speed" type="range" min="0" max="1" step="0.01">
+            <span id="parent-speed-value">0.78</span>
+          </label>
+          <div class="summary-actions">
+            <button id="parent-save" class="big" type="button">保存调整</button>
+            <button id="parent-rollback" class="pill" type="button">恢复上一版规则</button>
+          </div>
+          <p id="parent-error" class="gate-error"></p>
+        </section>
+
+        <section class="parent-section">
+          <h3>进化小记</h3>
+          <p class="sub small">只用大白话说明自动调整、家长调整和回滚。</p>
+          <div id="parent-log" class="evo-log"></div>
+        </section>
       </div>
     </section>
 
@@ -102,5 +170,6 @@
   <script src="/js/net.js"></script>
   <script src="/js/keyboard.js"></script>
   <script src="/js/game.js"></script>
+  <script src="/js/parent.js"></script>
 </body>
 </html>
