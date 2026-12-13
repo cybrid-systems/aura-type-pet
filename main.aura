@@ -18,6 +18,7 @@
 (require "lib/profile")
 (require "lib/rules")
 (require "lib/game")
+(require "lib/evo/engine")
 (require "lib/http_api")
 (require "lib/ws_api")
 
@@ -28,15 +29,32 @@
 (define (ensure-dir path)
   (let ((dir (path-dirname path)))
     (if (and (not (string=? dir ".")) (not (string=? dir "/")))
-      (make-directory dir)
+      ; prod 预设没有 write 能力；run.sh 会先 mkdir -p data。
+      ; 这里能创建就创建，不能创建也不阻断 SQLite/只读启动。
+      (try (make-directory dir) (catch (e) #f))
       #f)))
 
 (ensure-dir DB-PATH)
 (store:init! DB-PATH)
 (profile:init!)
+(evo:init! (hash))
 
-(define HTTP (http:make HOST PORT))
-(define WS (ws:make-server))
+;; Aura 的 live workspace 刚被 set-code/eval-current 换过时，紧接着创建
+;; webhook/websocket 的 atomic counter 偶尔会读到旧槽（nightly 的移动 GC
+;; 时序问题）。失败就重建一次服务器对象，计数器是新建的。
+(define (make-with-retry label thunk attempts)
+  (let ((r (try (thunk) (catch (e) e))))
+    (if (hash? r)
+      r
+      (if (> attempts 1)
+        (begin
+          (fiber:sleep 5)
+          (make-with-retry label thunk (- attempts 1)))
+        (error (string-append label " 启动失败: " (format "~a" r)))))))
+
+(define HTTP (make-with-retry "HTTP" (lambda () (http:make HOST PORT)) 8))
+(define WS (make-with-retry "WebSocket" (lambda () (ws:make-server)) 8))
+(ws:set-rule-notifier! WS)
 
 ;; 一个端口同时服务普通 HTTP 与 /ws 升级。
 (webhook:on-upgrade! HTTP

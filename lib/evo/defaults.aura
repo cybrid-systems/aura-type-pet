@@ -1,0 +1,34 @@
+;; lib/evo/defaults.aura — 活规则默认值与初始版本。
+
+(require "std/string" all:)
+
+(define evo:default-sexpr
+  (string-append
+    "(rules\n"
+    "  (spawn-policy (weak-key-boost 1.6) (confusion-pair-boost 1.4) (new-key-share 0.25) (review-share 0.20))\n"
+    "  (speed (base 0.35) (weak-key-slow 0.80) (step-up 0.05) (step-down 0.10))\n"
+    "  (bubble (weak-key-size 1.35) (double-letter-share 0.0))\n"
+    "  (hint (finger-highlight #t) (after-misses 1))\n"
+    "  (shield (after-consecutive-misses 2))\n"
+    "  (boss (wake-hits 4) (time-limit-s 25))\n"
+    "  (flow (target-low 0.75) (target-high 0.85)))"))
+
+(define (evo:default-rules)
+  (hash "spawn-policy" (hash "weak-key-boost" 1.6
+                             "confusion-pair-boost" 1.4
+                             "new-key-share" 0.25
+                             "review-share" 0.20)
+        "speed" (hash "base" 0.35 "weak-key-slow" 0.80
+                      "step-up" 0.05 "step-down" 0.10)
+        "bubble" (hash "weak-key-size" 1.35 "double-letter-share" 0.0)
+        "hint" (hash "finger-highlight" #t "after-misses" 1)
+        "shield" (hash "after-consecutive-misses" 2)
+        "boss" (hash "wake-hits" 4 "time-limit-s" 25)
+        "flow" (hash "target-low" 0.75 "target-high" 0.85)))
+
+(define (evo:default-state)
+  (hash "rules" (evo:default-rules)
+        "sexpr" evo:default-sexpr
+        "version" 0
+        "decision" "KEEP"
+        "parent" #f))

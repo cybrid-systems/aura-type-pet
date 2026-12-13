@@ -1,0 +1,110 @@
+;; lib/evo/sexpr.aura — 受限 S 表达式解析器。
+;;
+;; 只做数据解析：不 eval、不认识函数调用、不做宏展开。字符串/符号/数字/布尔
+;; 都是数据；白名单校验在 lib/evo/validate.aura 里完成。
+;;
+;; 限制（超限直接拒绝，解析器不递归爆栈）：
+;;   文本 ≤ 4096 字符、嵌套 ≤ 12 层、节点 ≤ 400。
+
+(require "std/string" all:)
+(require "std/list" all:)
+
+(define MAX-TEXT 4096)
+(define MAX-DEPTH 12)
+(define MAX-NODES 400)
+
+(define (sexpr:ws? c)
+  (or (= c 32) (= c 9) (= c 10) (= c 13)))
+
+(define (sexpr:delim? c)
+  (or (sexpr:ws? c) (= c 40) (= c 41) (= c 59) (= c 34)))
+
+;; token: #{k:"(", ")", "atom" "string", v:...}
+(define (sexpr:tokenize text)
+  (let ((n (string-length text)))
+    (let loop ((i 0) (tokens (list)))
+      (if (>= i n)
+        (reverse tokens)
+        (let* ((c (string-ref text i)))
+          (cond
+            ((sexpr:ws? c) (loop (+ i 1) tokens))
+            ((= c 59) ; ; 注释到行尾
+             (let skip ((j i))
+               (if (or (>= j n) (= (string-ref text j) 10))
+                 (loop j tokens)
+                 (skip (+ j 1)))))
+            ((= c 40) (loop (+ i 1) (cons (hash "k" "(") tokens)))
+            ((= c 41) (loop (+ i 1) (cons (hash "k" ")") tokens)))
+            ((= c 34)
+             (let read ((j (+ i 1)) (acc (list)))
+               (if (>= j n)
+                 (error "字符串没有结束引号")
+                 (if (= (string-ref text j) 34)
+                   (loop (+ j 1) (cons (hash "k" "string"
+                                             "v" (list->string (reverse acc))) tokens))
+                   (read (+ j 1) (cons (string-ref text j) acc))))))
+            (else
+             (let read ((j i) (acc (list)))
+               (if (or (>= j n) (sexpr:delim? (string-ref text j)))
+                 (let ((s (list->string (reverse acc))))
+                   (if (string=? s "")
+                     (error (string-append "无法识别的字符: " (list->string (list c))))
+                     (loop j (cons (hash "k" "atom" "v" s) tokens))))
+                 (read (+ j 1) (cons (string-ref text j) acc)))))))))))
+
+(define (sexpr:atom-token s)
+  (cond
+    ((string=? s "#t") (hash "k" "bool" "v" #t))
+    ((string=? s "#f") (hash "k" "bool" "v" #f))
+    (else
+      (let ((num (try (string->number s) (catch (e) #f))))
+        (if (number? num)
+          (hash "k" "num" "v" num)
+          (hash "k" "sym" "v" s))))))
+
+(define (sexpr:parse-tokens tokens)
+  (let ((pos 0)
+        (nodes 0))
+    (define (next) (list-ref tokens pos))
+    (define (at-end?) (>= pos (length tokens)))
+    (define (parse depth)
+      (if (> depth MAX-DEPTH)
+        (error (string-append "嵌套太深（最多 " (number->string MAX-DEPTH) " 层）"))
+        (if (at-end?)
+          (error "表达式没有结束")
+          (let ((tok (next)))
+            (set! nodes (+ nodes 1))
+            (if (> nodes MAX-NODES)
+              (error (string-append "节点太多（最多 " (number->string MAX-NODES) " 个）")))
+            (cond
+              ((string=? (hash-ref tok "k") "(")
+               (set! pos (+ pos 1))
+               (let loop ((items (list)))
+                 (if (at-end?)
+                   (error "缺少右括号")
+                   (if (string=? (hash-ref (next) "k") ")")
+                     (begin (set! pos (+ pos 1)) (reverse items))
+                     (loop (cons (parse (+ depth 1)) items))))))
+              ((string=? (hash-ref tok "k") ")")
+               (error "多了一个右括号"))
+              ((string=? (hash-ref tok "k") "atom")
+               (set! pos (+ pos 1))
+               (sexpr:atom-token (hash-ref tok "v")))
+              ((string=? (hash-ref tok "k") "string")
+               (set! pos (+ pos 1))
+               (hash "k" "string" "v" (hash-ref tok "v" "")))
+              (else (error "解析器内部错误")))))))
+    (let ((ast (parse 0)))
+      (if (not (at-end?))
+        (error "表达式后面还有多余内容")
+        (hash "ok" #t "ast" ast "nodes" nodes)))))
+
+(define (sexpr:parse text)
+  (cond
+    ((not (string? text)) (hash "ok" #f "error" "规则需要是文本"))
+    ((> (string-length text) MAX-TEXT)
+     (hash "ok" #f "error" (string-append "规则文本太长（最多 " (number->string MAX-TEXT) " 字符）")))
+    (else
+      (try
+        (sexpr:parse-tokens (sexpr:tokenize text))
+        (catch (e) (hash "ok" #f "error" (format "~a" e)))))))

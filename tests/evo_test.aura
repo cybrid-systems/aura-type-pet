@@ -1,0 +1,206 @@
+;; 自进化引擎单元测试：白名单、弱键/心流、影子回放、rebind、自动回滚。
+(require "tests/harness")
+(require "std/fs" all:)
+(require "std/io" all:)
+(require "lib/store")
+(require "lib/profile")
+(require "lib/rules")
+(require "lib/game")
+(require "lib/evo/engine")
+(require "lib/evo/validate")
+(require "lib/evo/render")
+
+(define (fresh! name)
+  (store:close)
+  (let ((path (string-append "tmp/" name)))
+    (for-each (lambda (p) (try (file-delete p) (catch (e) #f)))
+              (list path (string-append path "-wal") (string-append path "-shm")))
+    (store:init! path)
+    (profile:init!)
+    (evo:init! (hash))))
+
+(define (hit-event key ok rt)
+  (hash "round_id" 1 "bubble_id" "b" "expected" key "pressed"
+        (if ok key "z") "hit" ok "shift" #f "rt_ms" rt))
+
+(define (feed! key ok n rt)
+  (let loop ((i 0))
+    (if (< i n)
+      (begin
+        (profile:record-event! (hit-event key ok rt))
+        (loop (+ i 1)))
+      #f)))
+
+(define (speed-base) (exact->inexact (rules:param "speed" "base" 0.35)))
+(define (weak-boost) (exact->inexact (rules:param "spawn-policy" "weak-key-boost" 1.6)))
+(define (weak-size) (exact->inexact (rules:param "bubble" "weak-key-size" 1.35)))
+
+(define (weight-of key)
+  (let* ((keys (profile:keys))
+         (ws (game:key-weights keys 3)))
+    (let loop ((ks keys) (vs ws))
+      (cond ((null? ks) 0.0)
+            ((string=? (car ks) key) (car vs))
+            (else (loop (cdr ks) (cdr vs)))))))
+
+(define (plain-texts n)
+  (map (lambda (r) (hash-ref r "plain_text" "")) (store:log-list n)))
+
+;; ── 白名单 ───────────────────────────────────────────────────
+
+(t-group "whitelist")
+(let ((ok (validate:text (rules:sexpr))))
+  (t-check "default-ok" (hash-ref ok "ok") #t))
+(define (valid-text-with repl)
+  (let ((s (rules:sexpr)))
+    (string-replace s repl " ")))
+
+(t-check "unknown-param"
+          (hash-ref (validate:text
+                      (string-replace (rules:sexpr) "(review-share 0.20)" "(evil 1)")) "ok")
+          #f)
+(t-check "out-of-range"
+          (hash-ref (validate:text
+                      (string-replace (rules:sexpr) "(weak-key-boost 1.6)" "(weak-key-boost 9.0)")) "ok")
+          #f)
+(t-check "lambda-rejected"
+          (hash-ref (validate:text
+                      (string-replace (rules:sexpr) "(base 0.35)" "(base (lambda (x) x))")) "ok")
+          #f)
+(t-check "string-rejected"
+          (hash-ref (validate:text
+                      (string-replace (rules:sexpr) "(base 0.35)" "(base \"0.35\")")) "ok")
+          #f)
+(t-check "flow-fixed"
+          (hash-ref (validate:text
+                      (string-replace (rules:sexpr) "(target-low 0.75)" "(target-low 0.6)")) "ok")
+          #f)
+(t-check "deep-nesting"
+          (hash-ref (validate:text
+                      (string-append "(rules " (string-repeat "(x " 20) (string-repeat ")" 20) ")")) "ok")
+          #f)
+(t-check "too-long"
+          (hash-ref (validate:text
+                      (string-append "(rules " (string-repeat "a" 5000) ")")) "ok")
+          #f)
+(t-check "rules-unchanged"
+          (let ((v (rules:version))
+                (s (rules:sexpr)))
+            (evo:force-apply! "(rules (speed (base 9)))" "bad")
+            (and (= (rules:version) v) (string=? (rules:sexpr) s)))
+          #t)
+
+;; ── 弱键特训 ─────────────────────────────────────────────────
+
+(t-group "weak-key")
+(fresh! "evo_weak.sqlite")
+(profile:stage-set! 3 5)
+(define w-before (weight-of "g"))
+(define speed-before (speed-base))
+(feed! "g" #f 20 1800.0)
+(t-check "g-is-weak" (member "g" (profile:weak-keys)) (list "g"))
+(let ((res (evo:maybe-propose! "test")))
+  (t-check "applied" (hash-ref res "applied") #t)
+  (t-check "version-bumped" (> (rules:version) 1) #t)
+  (t-check "boost-up" (> (weak-boost) 1.6) #t)
+  (t-check "size-up" (> (weak-size) 1.35) #t)
+  (t-check "speed-down" (< (speed-base) speed-before) #t)
+  (t-check "weight-up" (> (weight-of "g") w-before) #t)
+  (t-check "plain-has-g"
+            (let ((p (car (plain-texts 1))))
+              (and (string? p) (> (string-length p) 0)))
+            #t)
+  (t-check "g-mentioned"
+            (let loop ((ps (plain-texts 6)))
+              (cond ((null? ps) #f)
+                    ((string-contains? (car ps) "G") #t)
+                    (else (loop (cdr ps)))))
+            #t))
+
+;; ── 太轻松 / 太难 ────────────────────────────────────────────
+
+(t-group "too-easy")
+(fresh! "evo_easy.sqlite")
+(profile:stage-set! 3 5)
+(define easy-before (speed-base))
+(feed! "f" #t 40 400.0)
+(let ((res (evo:maybe-propose! "easy")))
+  (t-check "applied" (hash-ref res "applied") #t)
+  (t-check "speed-up" (> (speed-base) easy-before) #t)
+  (t-check "under-stage-max" (<= (speed-base) 0.68) #t))
+
+(t-group "too-hard")
+(fresh! "evo_hard.sqlite")
+(profile:stage-set! 3 5)
+(define hard-before (speed-base))
+(feed! "g" #f 30 2000.0)
+(let ((res (evo:maybe-propose! "hard")))
+  (t-check "applied" (hash-ref res "applied") #t)
+  (t-check "speed-down" (< (speed-base) hard-before) #t))
+
+;; ── 连续按错 2 次 ────────────────────────────────────────────
+
+(t-group "two-misses")
+(fresh! "evo_shield.sqlite")
+(profile:stage-set! 2 1)
+(define shield-before (speed-base))
+(profile:record-event! (hit-event "g" #f 800.0))
+(evo:on-key-event! (hit-event "g" #f 800.0))
+(profile:record-event! (hit-event "g" #f 800.0))
+(evo:on-key-event! (hit-event "g" #f 800.0))
+(t-check "speed-down" (< (speed-base) shield-before) #t)
+(t-check "log-mentions-shield"
+          (let loop ((ps (plain-texts 5)))
+            (cond ((null? ps) #f)
+                  ((string-contains? (car ps) "护盾") #t)
+                  (else (loop (cdr ps)))))
+          #t)
+
+;; ── 强制坏规则 → 观察窗口自动回滚 ────────────────────────────
+
+(t-group "rollback")
+(fresh! "evo_rollback.sqlite")
+(profile:stage-set! 3 5)
+(feed! "f" #t 40 400.0)
+(define good-version (rules:version))
+(define fast (render:rules (evo:with-param (rules:current) "speed" "base" 0.70)))
+(define forced (evo:force-apply! fast "bad-experiment"))
+(t-check "forced-ok" (hash-ref forced "ok") #t)
+(t-check "forced-version" (> (rules:version) good-version) #t)
+(let loop ((i 0))
+  (if (< i 14)
+    (let ((e (hit-event "g" #f 2400.0)))
+      (profile:record-event! e)
+      (evo:on-key-event! e)
+      (loop (+ i 1)))
+    #f))
+(t-check "rolled-back-version" (rules:version) good-version)
+(t-check "rolled-back-decision" (rules:decision) "ROLLBACK")
+(t-check "rollback-log"
+          (let loop ((ps (plain-texts 6)))
+            (cond ((null? ps) #f)
+                  ((string-contains? (car ps) "退回") #t)
+                  (else (loop (cdr ps)))))
+          #t)
+(t-group "restart-after-rollback")
+(let ((good-base (rules:param "speed" "base" 0.35))
+      (good-ver (rules:version)))
+  (store:close)
+  (store:init! "tmp/evo_rollback.sqlite")
+  (profile:init!)
+  (evo:init! (hash))
+  (t-check "loads-good-version" (rules:version) good-ver)
+  (t-check "loads-good-base" (rules:param "speed" "base" 0.35) good-base)
+  (t-check "decision-keep" (rules:decision) "KEEP")
+  (t-check "not-fast" (< (speed-base) 0.6) #t))
+
+(t-check "all-log-plaintext"
+          (let loop ((rs (store:log-list 20)))
+            (cond ((null? rs) #t)
+                  ((let ((p (hash-ref (car rs) "plain_text" "")))
+                     (and (string? p) (> (string-length p) 0)))
+                   (loop (cdr rs)))
+                  (else #f)))
+          #t)
+
+(t-done "evo_test.aura")

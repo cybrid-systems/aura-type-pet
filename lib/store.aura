@@ -481,31 +481,51 @@
   (if (string=? (store:mode) "sqlite")
     (db:query-one
       (string-append "SELECT version,rules_sexpr,parent_version,decision,created_at_ms"
-        " FROM rule_versions WHERE profile_id=1 ORDER BY version DESC LIMIT 1")
+        " FROM rule_versions WHERE profile_id=1 AND decision='KEEP' ORDER BY version DESC LIMIT 1")
       '())
     (let loop ((rs (store:json-array "rule_versions")))
       (if (null? rs) #f
           (let ((best (loop (cdr rs))))
-            (if (and (hash? best)
-                     (>= (hash-ref best "version" 0) (hash-ref (car rs) "version" 0)))
-              best
-              (car rs)))))))
+            (cond
+              ((not (string=? (hash-ref (car rs) "decision" "") "KEEP")) best)
+              ((and (hash? best)
+                    (>= (hash-ref best "version" 0) (hash-ref (car rs) "version" 0)))
+               best)
+              (else (car rs))))))))
 
 (define (store:rule-previous version)
   (if (string=? (store:mode) "sqlite")
     (db:query-one
       (string-append "SELECT version,rules_sexpr,parent_version,decision,created_at_ms"
-        " FROM rule_versions WHERE profile_id=1 AND version<?1 ORDER BY version DESC LIMIT 1")
+        " FROM rule_versions WHERE profile_id=1 AND decision='KEEP' AND version<?1 ORDER BY version DESC LIMIT 1")
       (list version))
     (let loop ((rs (store:json-array "rule_versions")) (best #f))
       (cond
         ((null? rs) best)
-        ((< (hash-ref (car rs) "version" 0) version)
+        ((and (string=? (hash-ref (car rs) "decision" "") "KEEP")
+              (< (hash-ref (car rs) "version" 0) version))
          (if (or (not (hash? best))
                  (> (hash-ref (car rs) "version" 0) (hash-ref best "version" 0)))
            (loop (cdr rs) (car rs))
            (loop (cdr rs) best)))
         (else (loop (cdr rs) best))))))
+
+(define (store:rule-mark! version decision)
+  (if (string=? (store:mode) "sqlite")
+    (db:run "UPDATE rule_versions SET decision=?1 WHERE version=?2" (list decision version))
+    (let ((state (store:json-state)))
+      (hash-set! state "rule_versions"
+        (map (lambda (r)
+               (if (= (hash-ref r "version" 0) version)
+                 (hash "version" version "profile_id" 1
+                       "rules_sexpr" (hash-ref r "rules_sexpr" "")
+                       "parent_version" (hash-ref r "parent_version" #f)
+                       "decision" decision
+                       "created_at_ms" (hash-ref r "created_at_ms" 0))
+                 r))
+             (store:json-array "rule_versions")))
+      (store:json-save!)))
+  #t)
 
 (define (store:rule-list n)
   (if (string=? (store:mode) "sqlite")

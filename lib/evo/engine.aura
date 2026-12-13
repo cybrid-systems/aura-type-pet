@@ -1,0 +1,341 @@
+;; lib/evo/engine.aura — 心流控制、弱键/混淆键特训、影子回放、
+;; mutate:rebind 热更新、观察窗口与自动回滚。
+;;
+;; 决策链：提案 → 白名单 → 影子回放 → rebind → 写版本/日志 → WS rule_update。
+;; 唯一允许在局内立即生效的是“更友好”的降速/放大（以及护盾星）。
+
+(require "std/string" all:)
+(require "std/list" all:)
+(require "lib/util")
+(require "lib/store")
+(require "lib/profile")
+(require "lib/curriculum")
+(require "lib/rules")
+(require "lib/evo/defaults")
+(require "lib/evo/validate")
+(require "lib/evo/render")
+(require "lib/evo/shadow")
+
+(define EVO-STATE
+  (hash "observing" #f
+        "obs-count" 0
+        "obs-window" 12
+        "pre-rate" 0.0
+        "obs-version" #f
+        "friendly-armed" #t
+        "last-trigger" ""))
+
+(define (evo:state) EVO-STATE)
+(define (evo:set! k v) (hash-set! EVO-STATE k v))
+
+(define (evo:init! store)
+  (rules:init! store)
+  (set! EVO-STATE
+    (hash "observing" #f "obs-count" 0 "obs-window" 12
+          "pre-rate" 0.0 "obs-version" #f
+          "friendly-armed" #t "last-trigger" ""))
+  (evo:status))
+
+(define (evo:status)
+  (hash "version" (rules:version)
+        "decision" (rules:decision)
+        "observing" (hash-ref EVO-STATE "observing" #f)
+        "obs_count" (hash-ref EVO-STATE "obs-count" 0)
+        "obs_version" (hash-ref EVO-STATE "obs-version" #f)
+        "plain_text" (hash-ref EVO-STATE "last-trigger" "")))
+
+(define (evo:max-version)
+  (let ((rows (store:rule-list 1)))
+    (if (pair? rows) (hash-ref (car rows) "version" 0) 0)))
+
+(define (evo:with-param rules slot param value)
+  (let ((out (hash-copy rules))
+        (sh (hash-copy (hash-ref rules slot (hash)))))
+    (hash-set! sh param value)
+    (hash-set! out slot sh)
+    out))
+
+(define (evo:param rules slot param default)
+  (hash-ref (hash-ref rules slot (hash)) param default))
+
+(define (evo:settings-max-speed)
+  (let ((s (hash-ref (profile:profile) "settings" (hash))))
+    (hash-ref s "max_speed" 1.0)))
+
+(define (evo:speed-bounds stage)
+  (let* ((st (curriculum:stage stage))
+         (lo (exact->inexact (hash-ref st "speed-min" 0.1)))
+         (hi (min (exact->inexact (hash-ref st "speed-max" 1.0))
+                  (exact->inexact (evo:settings-max-speed)))))
+    (list lo hi)))
+
+(define (evo:first-names xs n)
+  (let loop ((ys xs) (i 0) (acc (list)))
+    (if (or (null? ys) (>= i n))
+      (reverse acc)
+      (loop (cdr ys) (+ i 1) (cons (car ys) acc)))))
+
+(define (evo:plain-for rules weak conf rate speed-up speed-down)
+  (let ((parts (list)))
+    (if speed-up
+      (set! parts (cons "你已经很稳啦，泡泡会稍微快一点点。" parts))
+      #f)
+    (if speed-down
+      (set! parts (cons "发现有些字母反应还慢，已经让泡泡慢一点。" parts))
+      #f)
+    (if (pair? weak)
+      (set! parts (cons (string-append "发现 " (string-upcase (car weak))
+                                       " 键反应偏慢，已让它多出现几次，还放慢、放大了一点。")
+                        parts))
+      #f)
+    (if (pair? conf)
+      (set! parts (cons (string-append "发现 " (string-upcase (car conf)) " 和 "
+                                       (string-upcase (car (cdr conf)))
+                                       " 容易按混，已经把这一对放进慢速特训。")
+                        parts))
+      #f)
+    (if (null? parts)
+      "这次只把出题顺序轻轻调整了一下，继续玩吧。"
+      (string-join (reverse parts) ""))))
+
+(define (evo:candidate)
+  (let* ((p (profile:profile))
+         (stage (hash-ref p "stage" 1))
+         (rules (rules:current))
+         (rate (profile:recent-accuracy 30))
+         (weak (profile:weak-keys))
+         (conf (profile:confusion-letters))
+         (bounds (evo:speed-bounds stage))
+         (lo (car bounds))
+         (hi (car (cdr bounds)))
+         (base (exact->inexact (evo:param rules "speed" "base" 0.35)))
+         (step-up (exact->inexact (evo:param rules "speed" "step-up" 0.05)))
+         (step-down (exact->inexact (evo:param rules "speed" "step-down" 0.10)))
+         (target-low (rules:target-low))
+         (target-high (rules:target-high))
+         (speed-up? (> rate target-high))
+         (speed-down? (< rate target-low))
+         (new-base (util:clamp (cond (speed-up? (+ base step-up))
+                                     (speed-down? (- base step-down))
+                                     (else base))
+                               lo hi))
+         (boost (exact->inexact (evo:param rules "spawn-policy" "weak-key-boost" 1.6)))
+         (conf-boost (exact->inexact (evo:param rules "spawn-policy" "confusion-pair-boost" 1.4)))
+         (size (exact->inexact (evo:param rules "bubble" "weak-key-size" 1.35)))
+         (slow (exact->inexact (evo:param rules "speed" "weak-key-slow" 0.8)))
+         (dbl (exact->inexact (evo:param rules "bubble" "double-letter-share" 0.0)))
+         (new-boost (if (pair? weak) (util:clamp (+ boost 0.15) 1.0 3.0) boost))
+         (new-conf (if (pair? conf) (util:clamp (+ conf-boost 0.15) 1.0 3.0) conf-boost))
+         (new-size (if (pair? weak) (util:clamp (+ size 0.05) 1.0 1.6) size))
+         (new-slow (if (pair? weak) (util:clamp (- slow 0.03) 0.6 1.0) slow))
+         (new-dbl (if (and (>= stage 4) speed-up?)
+                    (util:clamp (+ dbl 0.05) 0.0 0.4)
+                    dbl))
+         (r1 (evo:with-param rules "speed" "base" (util:round3 new-base)))
+         (r2 (evo:with-param r1 "spawn-policy" "weak-key-boost" (util:round3 new-boost)))
+         (r3 (evo:with-param r2 "spawn-policy" "confusion-pair-boost" (util:round3 new-conf)))
+         (r4 (evo:with-param r3 "bubble" "weak-key-size" (util:round3 new-size)))
+         (r5 (evo:with-param r4 "speed" "weak-key-slow" (util:round3 new-slow)))
+         (r6 (evo:with-param r5 "bubble" "double-letter-share" (util:round3 new-dbl))))
+    (hash "rules" r6
+          "rate" rate
+          "weak" weak
+          "conf" conf
+          "speed_up" speed-up?
+          "speed_down" speed-down?
+          "changed" (not (validate:rules-equal? rules r6))
+          "plain" (evo:plain-for r6 weak conf rate speed-up? speed-down?))))
+
+(define (evo:log! decision reason plain old-version new-version evidence)
+  (store:log-add!
+    (hash "ts_ms" (util:now-ms)
+          "decision" decision
+          "reason" reason
+          "plain_text" plain
+          "old_version" old-version
+          "new_version" new-version
+          "evidence_json" (json-encode evidence))))
+
+(define (evo:rule-update-payload plain)
+  (hash "type" "rule_update"
+        "version" (rules:version)
+        "decision" (rules:decision)
+        "plain_text" plain
+        "rules" (rules:current)
+        "sexpr" (rules:sexpr)
+        "speed" (util:round3 (rules:speed-base (hash-ref (profile:profile) "stage" 1)
+                                               (profile:profile)))
+        "weak_key_boost" (rules:param "spawn-policy" "weak-key-boost" 1.6)
+        "weak_key_size" (rules:weak-size)
+        "weak_key_slow" (rules:weak-slow)
+        "target_low" (rules:target-low)
+        "target_high" (rules:target-high)))
+
+(define (evo:install-and-record! rules plain reason evidence decision observe?)
+  (let* ((sexpr (render:rules rules))
+         (check (validate:text sexpr)))
+    (if (not (hash-ref check "ok" #f))
+      (begin
+        (evo:log! "REJECT" (string-append "candidate-invalid: " (hash-ref check "error" ""))
+                  "这次想调整难度，但新规则没有通过检查，先保持原样。"
+                  (rules:version) (rules:version)
+                  (hash "error" (hash-ref check "error" "")))
+        (hash "applied" #f "error" (hash-ref check "error" "")))
+      (let* ((old (rules:version))
+             (next (+ (max old (evo:max-version)) 1))
+             (pre-rate (profile:recent-accuracy 30)))
+        (rules:install! (hash-ref check "rules") sexpr next decision old)
+        (store:rule-add! next sexpr old decision)
+        (evo:log! decision reason plain old next evidence)
+        (if observe?
+          (begin
+            (evo:set! "observing" #t)
+            (evo:set! "obs-count" 0)
+            (evo:set! "pre-rate" pre-rate)
+            (evo:set! "obs-version" next)
+            (evo:set! "obs-restore" old))
+          #f)
+        (evo:set! "last-trigger" plain)
+        (rules:notify! (evo:rule-update-payload plain))
+        (hash "applied" #t "version" next "plain" plain "rules" (hash-ref check "rules"))))))
+
+(define (evo:maybe-propose! trigger)
+  (let ((n (profile:recent-count 30)))
+    (if (< n 12)
+      #f
+      (let* ((cand (evo:candidate))
+             (rules (hash-ref cand "rules"))
+             (weak (hash-ref cand "weak"))
+             (stage (hash-ref (profile:profile) "stage" 1))
+             (evidence (hash "trigger" trigger
+                             "rate" (util:round3 (hash-ref cand "rate"))
+                             "weak_keys" weak
+                             "confusions" (profile:confusion-pairs)
+                             "speed_up" (hash-ref cand "speed_up")
+                             "speed_down" (hash-ref cand "speed_down"))))
+        (if (not (hash-ref cand "changed" #f))
+          (begin
+            (evo:log! "REJECT" "no-change"
+                      "这次看了一圈，觉得现在的难度刚刚好，就先不变。"
+                      (rules:version) (rules:version) evidence)
+            (hash "applied" #f "reason" "no-change"))
+          (let* ((stats (hash "events" (profile:recent)
+                              "weak_keys" weak
+                              "stage" stage
+                              "profile" (profile:profile)))
+                 (shadow (shadow:accept? (rules:current) rules stats)))
+            (if (not (hash-ref shadow "ok" #f))
+              (begin
+                (evo:log! "REJECT" "shadow-replay-worse"
+                          "这次想调整难度，但影子回放觉得会更难，先保持原样。"
+                          (rules:version) (rules:version)
+                          (hash "shadow" shadow "candidate" evidence))
+                (hash "applied" #f "reason" "shadow-reject" "shadow" shadow))
+              (evo:install-and-record!
+                rules (hash-ref cand "plain") "flow-and-training"
+                (hash "shadow" shadow "candidate" evidence) "KEEP"
+                (hash-ref cand "speed_up" #f)))))))))
+
+(define (evo:friendly-slowdown! round-id)
+  (let* ((p (profile:profile))
+         (stage (hash-ref p "stage" 1))
+         (rules (rules:current))
+         (bounds (evo:speed-bounds stage))
+         (lo (car bounds))
+         (hi (car (cdr bounds)))
+         (base (exact->inexact (evo:param rules "speed" "base" 0.35)))
+         (down (exact->inexact (evo:param rules "speed" "step-down" 0.1)))
+         (new-base (util:clamp (- base down) lo hi)))
+    (if (< new-base base)
+      (let* ((new-rules (evo:with-param rules "speed" "base" (util:round3 new-base)))
+             (plain "连续按错两次没关系，已经降一点速度，还送你一颗护盾星。"))
+        (evo:install-and-record! new-rules plain "two-consecutive-misses"
+                                 (hash "round_id" round-id "rate" (profile:recent-accuracy 10))
+                                 "KEEP" #f))
+      (begin
+        (evo:log! "REJECT" "already-slowest"
+                  "连续按错两次没关系，速度已经最慢啦，护盾星仍然送给你。"
+                  (rules:version) (rules:version)
+                  (hash "round_id" round-id))
+        (hash "applied" #f "reason" "already-slowest")))))
+
+(define (evo:on-key-event! event)
+  ; 观察窗口：新规则之后命中率明显变差 → 自动回滚
+  (if (hash-ref EVO-STATE "observing" #f)
+    (let ((count (+ (hash-ref EVO-STATE "obs-count" 0) 1)))
+      (evo:set! "obs-count" count)
+      (if (>= count (hash-ref EVO-STATE "obs-window" 12))
+        (let* ((rate (profile:recent-accuracy 12))
+               (pre (hash-ref EVO-STATE "pre-rate" 0.0)))
+          (evo:set! "observing" #f)
+          (if (or (< rate 0.55) (< rate (- pre 0.12)))
+            (evo:rollback-to! (hash-ref EVO-STATE "obs-restore" #f)
+                              (string-append "观察窗口命中率下降：" (format "~a" (util:round3 rate))))
+            #f))
+        #f))
+    #f)
+  ; 连续按错 2 次：下一次按键起立即降速（每次连错只触发一次）
+  (let ((hit (hash-ref event "hit" #f)))
+    (if hit
+      (evo:set! "friendly-armed" #t)
+      (if (and (hash-ref EVO-STATE "friendly-armed" #t)
+               (>= (profile:consecutive-misses) 2))
+        (begin
+          (evo:set! "friendly-armed" #f)
+          (evo:friendly-slowdown! (hash-ref event "round_id" #f)))
+        #f))))
+
+(define (evo:after-wave! round-id)
+  (evo:maybe-propose! "wave-end"))
+
+(define (evo:after-round! round-id)
+  (evo:maybe-propose! "round-end"))
+
+(define (evo:mark-window-rolled-back! target current)
+  (let loop ((v (+ target 1)))
+    (if (<= v current)
+      (begin (store:rule-mark! v "ROLLBACK") (loop (+ v 1)))
+      #f)))
+
+(define (evo:rollback-to! target reason)
+  (let* ((current (rules:version))
+         (row (if target (store:rule-get target) #f)))
+    (if (not (hash? row))
+      (hash "ok" #f "error" "没有更早的规则版本可以回退")
+      (let* ((text (hash-ref row "rules_sexpr" ""))
+             (ver (hash-ref row "version" 1))
+             (check (validate:text text)))
+        (if (not (hash-ref check "ok" #f))
+          (hash "ok" #f "error" "上一版规则也损坏了")
+          (begin
+            (evo:mark-window-rolled-back! ver current)
+            (rules:install! (hash-ref check "rules") text ver "ROLLBACK" #f)
+            (let ((plain "新难度让命中率掉了，已经自动退回上一版规则，我们慢慢来。"))
+              (evo:log! "ROLLBACK" reason plain current ver
+                        (hash "restored_version" ver))
+              (evo:set! "observing" #f)
+              (evo:set! "last-trigger" plain)
+              (rules:notify! (evo:rule-update-payload plain))
+              (hash "ok" #t "version" ver "old_version" current
+                    "plain_text" plain "rules" (rules:current)))))))))
+
+(define (evo:rollback! reason)
+  (let* ((current (rules:version))
+         (prev (store:rule-previous current)))
+    (evo:rollback-to! (if (hash? prev) (hash-ref prev "version" #f) #f) reason)))
+
+;; 实验入口（本地测试/家长面板）：跳过影子回放，但仍过白名单；
+;; 生效后进入观察窗口，变差会自动回滚。
+(define (evo:force-apply! text reason)
+  (let ((check (validate:text text)))
+    (if (not (hash-ref check "ok" #f))
+      (hash "ok" #f "error" (hash-ref check "error" "规则不合法"))
+      (let ((plain "试用了新的规则版本，接下来观察一小会儿，变难就自动退回。"))
+        (let ((res (evo:install-and-record!
+                     (hash-ref check "rules") plain reason
+                     (hash "forced" #t) "KEEP" #t)))
+          (if (hash-ref res "applied" #f)
+            (hash "ok" #t "version" (hash-ref res "version")
+                  "rules" (rules:current) "sexpr" (rules:sexpr)
+                  "plain_text" plain)
+            (hash "ok" #f "error" (hash-ref res "error" "应用失败"))))))))

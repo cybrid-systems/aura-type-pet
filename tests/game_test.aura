@@ -58,6 +58,20 @@
   (t-check "miss" (hash-ref miss "hit") #f)
   (t-true "hint" (string? (hash-ref miss "hint"))))
 
+(t-group "shield-after-two-misses")
+(let* ((plan (game:start-round!))
+       (rid (hash-ref plan "round_id"))
+       (b (car (hash-ref plan "bubbles")))
+       (k (hash-ref b "expected"))
+       (wrong (if (string=? k "f") "j" "f"))
+       (e (hash "round_id" rid "bubble_id" (hash-ref b "id")
+                "expected" k "pressed" wrong "shift" #f
+                "shown_at_ms" 0 "pressed_at_ms" 700))
+       (m1 (game:handle-key! e))
+       (m2 (game:handle-key! e)))
+  (t-check "first-miss" (hash-ref m1 "hit") #f)
+  (t-check "shield-after-two" (hash-ref m2 "shield") #t))
+
 (t-group "round-end")
 (let* ((plan (game:start-round!))
        (rid (hash-ref plan "round_id"))

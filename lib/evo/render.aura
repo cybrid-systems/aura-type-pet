@@ -1,0 +1,68 @@
+;; lib/evo/render.aura — 把规则 hash 稳定地写回 S 表达式文本。
+;; 槽与参数顺序固定，便于 diff、影子回放与版本比较。
+
+(require "std/string" all:)
+(require "std/list" all:)
+(require "lib/evo/validate")
+
+(define (render:num v)
+  (if (and (number? v) (integer? v) (not (inexact? v)))
+    (number->string v)
+    (let ((x (exact->inexact v)))
+      (number->string x))))
+
+(define (render:value kind v)
+  (if (string=? kind "bool")
+    (if v "#t" "#f")
+    (render:num v)))
+
+(define (render:param slot param v)
+  (let* ((spec (validate:spec slot param))
+         (kind (if spec (list-ref spec 2) "num")))
+    (string-append "(" param " " (render:value kind v) ")")))
+
+(define (render:slot slot params)
+  (let ((ps (validate:slot-params slot)))
+    (string-append "(" slot " "
+      (string-join
+        (map (lambda (p) (render:param slot p (hash-ref params p)))
+             ps)
+        " ")
+      ")")))
+
+(define (render:rules rules)
+  (string-append "(rules\n  "
+    (string-join
+      (map (lambda (slot) (render:slot slot (hash-ref rules slot (hash))))
+           (validate:slots))
+      "\n  ")
+    ")\n"))
+
+;; 生成 mutate:rebind 的表达式：返回完整规则状态 hash 的无参 lambda。
+(define (render:rule-lambda rules sexpr version decision parent)
+  (string-append "(lambda () (hash \"rules\" "
+    (render:rules-hash-code rules)
+    " \"sexpr\" " (json-encode sexpr)
+    " \"version\" " (render:num version)
+    " \"decision\" " (json-encode decision)
+    " \"parent\" " (if parent (render:num parent) "#f")
+    "))"))
+
+(define (render:rules-hash-code rules)
+  (string-append "(hash "
+    (string-join
+      (map (lambda (slot)
+             (string-append "\"" slot "\" "
+               (string-append "(hash "
+                 (string-join
+                   (map (lambda (p)
+                          (let* ((spec (validate:spec slot p))
+                                 (kind (list-ref spec 2))
+                                 (v (hash-ref (hash-ref rules slot (hash)) p 0)))
+                            (string-append "\"" p "\" " (render:value kind v))))
+                        (validate:slot-params slot))
+                   " ")
+                 ")")))
+           (validate:slots))
+      " ")
+    ")"))

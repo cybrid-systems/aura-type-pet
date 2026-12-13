@@ -1,81 +1,138 @@
-;; lib/rules.aura — S-expr 活规则的默认值与只读访问。
+;; lib/rules.aura — S-expr 活规则的当前状态与 mutate:rebind 热更新。
 ;;
-;; #1 先用固定默认规则；#2 会在这里加入解析、白名单校验与 mutate:rebind。
-;; 其它模块只通过 rules:current / rules:slot 读取，不直接依赖文本。
+;; 规则函数 rule:active-rule 是一个命名槽；进化器通过 mutate :rebind 替换它，
+;; 再 eval-current，让所有读取方立即看到新参数。进程不重启、连接不断开。
 
 (require "std/string" all:)
+(require "std/list" all:)
+(require "std/mutate" all:)
 (require "lib/util")
 (require "lib/curriculum")
+(require "lib/store")
+(require "lib/evo/defaults")
+(require "lib/evo/sexpr")
+(require "lib/evo/validate")
+(require "lib/evo/render")
 
-(define rules:default-sexpr
-  (string-append
-    "(rules\n"
-    "  (spawn-policy (weak-key-boost 1.6) (confusion-pair-boost 1.4) (new-key-share 0.25) (review-share 0.20))\n"
-    "  (speed (base 0.35) (weak-key-slow 0.80) (step-up 0.05) (step-down 0.10))\n"
-    "  (bubble (weak-key-size 1.35) (double-letter-share 0.0))\n"
-    "  (hint (finger-highlight #t) (after-misses 1))\n"
-    "  (shield (after-consecutive-misses 2))\n"
-    "  (boss (wake-hits 4) (time-limit-s 25))\n"
-    "  (flow (target-low 0.75) (target-high 0.85)))"))
+;; 文件加载的 define 不在 live workspace 中。rule:active-rule 是热更新目标，
+;; 但启动时不能立刻 set-code/eval-current（会把正在求值的入口栈搞坏）；
+;; 所以当前状态同时缓存到 RULES-LIVE，进化器 rebind 成功后再同步它。
+(define (rule:active-rule) (evo:default-state))
+(define RULES-LIVE (evo:default-state))
 
-(define (rules:defaults)
-  (hash "spawn-policy" (hash "weak-key-boost" 1.6
-                             "confusion-pair-boost" 1.4
-                             "new-key-share" 0.25
-                             "review-share" 0.20)
-        "speed" (hash "base" 0.35 "weak-key-slow" 0.80
-                      "step-up" 0.05 "step-down" 0.10)
-        "bubble" (hash "weak-key-size" 1.35 "double-letter-share" 0.0)
-        "hint" (hash "finger-highlight" #t "after-misses" 1)
-        "shield" (hash "after-consecutive-misses" 2)
-        "boss" (hash "wake-hits" 4 "time-limit-s" 25)
-        "flow" (hash "target-low" 0.75 "target-high" 0.85)))
-
-(define RULES-STATE
-  (hash "rules" (rules:defaults) "sexpr" rules:default-sexpr
-        "version" 0 "decision" "KEEP" "parent" #f))
-
-(define (rules:state) RULES-STATE)
-(define (rules:current) (hash-ref RULES-STATE "rules"))
-(define (rules:sexpr) (hash-ref RULES-STATE "sexpr"))
-(define (rules:version) (hash-ref RULES-STATE "version" 0))
-(define (rules:slot name)
-  (hash-ref (rules:current) name (hash)))
+(define (rules:state) RULES-LIVE)
+(define (rules:current) (hash-ref (rules:state) "rules" (evo:default-rules)))
+(define (rules:sexpr) (hash-ref (rules:state) "sexpr" evo:default-sexpr))
+(define (rules:version) (hash-ref (rules:state) "version" 0))
+(define (rules:decision) (hash-ref (rules:state) "decision" "KEEP"))
+(define (rules:parent) (hash-ref (rules:state) "parent" #f))
+(define (rules:slot name) (hash-ref (rules:current) name (hash)))
 (define (rules:param slot name default)
   (hash-ref (rules:slot slot) name default))
 
-(define (rules:set-state! rules sexpr version decision parent)
-  (set! RULES-STATE
-    (hash "rules" rules "sexpr" sexpr "version" version
-          "decision" decision "parent" parent))
-  RULES-STATE)
+(define RULES-NOTIFY #f)
+(define (rules:set-notifier! fn) (set! RULES-NOTIFY fn))
+(define (rules:notify! payload)
+  (if (procedure? RULES-NOTIFY) (RULES-NOTIFY payload) #f))
+
+(define (rules:build-state rules sexpr version decision parent)
+  (hash "rules" rules "sexpr" sexpr "version" version
+        "decision" decision "parent" parent))
+
+;; 文件加载的 define 不在 live workspace 中；第一次先用 set-code 把
+;; rule:active-rule 装进 workspace，之后每次只走 mutate:rebind。
+(define RULES-SEEDED #f)
+
+(define (rules:seed-workspace! expr)
+  (set-code (string-append "(define rule:active-rule " expr ")\n"))
+  (eval-current)
+  (fiber:sleep 1)
+  (set! RULES-SEEDED #t))
+
+(define (rules:install! rules sexpr version decision parent)
+  (let* ((expr (render:rule-lambda rules sexpr version decision parent))
+         (res (try
+                (if RULES-SEEDED
+                  (mutate :rebind "rule:active-rule" expr
+                          (string-append "aura-type-pet:rule-v" (number->string version)))
+                  (begin (rules:seed-workspace! expr) #t))
+                (catch (e) e))))
+    (if (not (eq? res #t))
+      (error (string-append "规则热更新失败（mutate:rebind）: " (format "~a" res)))
+      (begin
+        (if RULES-SEEDED (begin (eval-current) (fiber:sleep 1)) #f)
+        (let ((state (rule:active-rule)))
+          (if (not (= (hash-ref state "version" -1) version))
+            (error "规则热更新后版本没有生效")
+            (begin
+              (set! RULES-LIVE state)
+              state)))))))
+
+(define (rules:validate-text text)
+  (validate:text text))
+
+;; 在程序最早期把 rule:active-rule 装进 live workspace（默认值），
+;; 避免之后的大量分配再触发 set-code/eval-current。
+(define (rules:init! store)
+  (let ((row (store:rule-latest)))
+    (if (hash? row)
+      (let* ((text (hash-ref row "rules_sexpr" ""))
+             (ver (hash-ref row "version" 1))
+             (check (validate:text text)))
+        (if (hash-ref check "ok" #f)
+          (set! RULES-LIVE
+            (rules:build-state (hash-ref check "rules") text ver
+                               "KEEP" (hash-ref row "parent_version" #f)))
+          (begin
+            ; 存档里的规则损坏：回退默认，保留证据
+            (store:log-add!
+              (hash "decision" "REJECT" "reason" "stored-rule-invalid"
+                    "plain_text" "存档里的规则有点问题，先换回熟悉的默认难度。"
+                    "old_version" ver "new_version" 1
+                    "evidence_json" (json-encode (hash "error" (hash-ref check "error")
+                                                        "text_len" (string-length text)
+                                                        "text" (if (> (string-length text) 200)
+                                                                 (substring text 0 200) text)))))
+            (store:rule-add! 1 evo:default-sexpr #f "KEEP")
+            (set! RULES-LIVE
+              (rules:build-state (evo:default-rules) evo:default-sexpr 1 "KEEP" #f)))))
+      (begin
+        (store:rule-add! 1 evo:default-sexpr #f "KEEP")
+        (store:log-add!
+          (hash "decision" "KEEP" "reason" "initial-default"
+                "plain_text" "开始冒险啦，先按默认难度陪你玩。"
+                "old_version" #f "new_version" 1
+                "evidence_json" "{}"))
+        (set! RULES-LIVE
+          (rules:build-state (evo:default-rules) evo:default-sexpr 1 "KEEP" #f))))))
 
 (define (rules:set-static! rules sexpr)
-  (rules:set-state! rules sexpr (rules:version)
-                    (hash-ref RULES-STATE "decision" "KEEP") #f))
+  (rules:install! rules sexpr (rules:version) "KEEP" (rules:parent)))
 
-;; 家长设置的最高速度与阶段上下限共同夹住 base。
+;; 家长最高速度与阶段上下限共同夹住 base。
 (define (rules:speed-base stage profile)
   (let* ((st (curriculum:stage stage))
-         (max-by-parent (let ((s (hash-ref profile "settings" (hash))))
-                          (hash-ref s "max_speed" 1.0)))
+         (settings (hash-ref profile "settings" (hash)))
+         (max-by-parent (hash-ref settings "max_speed" 1.0))
          (lo (hash-ref st "speed-min" 0.1))
          (hi (min (hash-ref st "speed-max" 1.0) max-by-parent 1.0))
          (base (rules:param "speed" "base" 0.35)))
-    (util:clamp base lo hi)))
+    (util:clamp (exact->inexact base) (exact->inexact lo) (exact->inexact hi))))
 
-;; 相对速度 0~1 → 下落毫秒。越大越快、时间越短。
 (define (rules:fall-ms speed)
-  (- 9000.0 (* 6500.0 (util:clamp speed 0.0 1.0))))
+  (- 9000.0 (* 6500.0 (util:clamp (exact->inexact speed) 0.0 1.0))))
 
 (define (rules:weak-slow)
-  (util:clamp (rules:param "speed" "weak-key-slow" 0.8) 0.6 1.0))
+  (util:clamp (exact->inexact (rules:param "speed" "weak-key-slow" 0.8)) 0.6 1.0))
 
 (define (rules:weak-size)
-  (util:clamp (rules:param "bubble" "weak-key-size" 1.35) 1.0 1.6))
+  (util:clamp (exact->inexact (rules:param "bubble" "weak-key-size" 1.35)) 1.0 1.6))
 
 (define (rules:boss-wake-hits)
   (inexact->exact (util:clamp (rules:param "boss" "wake-hits" 4) 3 6)))
 
 (define (rules:boss-time-limit-s)
   (inexact->exact (util:clamp (rules:param "boss" "time-limit-s" 25) 15 40)))
+
+(define (rules:target-low) (rules:param "flow" "target-low" 0.75))
+(define (rules:target-high) (rules:param "flow" "target-high" 0.85))

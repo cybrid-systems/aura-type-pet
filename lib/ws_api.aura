@@ -13,6 +13,7 @@
 (require "lib/curriculum")
 (require "lib/rules")
 (require "lib/game")
+(require "lib/evo/engine")
 
 (define (ws:send-json! conn value)
   (ws:send! conn (json-encode value))
@@ -52,14 +53,16 @@
            (let ((fb (game:handle-key! msg)))
              (if (hash? fb) (ws:send-json! conn fb) #f)))
           ((string=? type "wave_end")
-           (let* ((rid (hash-ref msg "round_id" #f))
-                  (next (if rid (game:next-wave! rid) #f)))
+           (let* ((rid (hash-ref msg "round_id" #f)))
+             (if rid (evo:after-wave! rid) #f)
+             (let ((next (if rid (game:next-wave! rid) #f)))
              (if (hash? next)
                (ws:send-json! conn next)
-               (ws:send-json! conn (hash "type" "wave_done" "has_more" #f)))))
+               (ws:send-json! conn (hash "type" "wave_done" "has_more" #f))))))
           ((string=? type "round_end")
            (let* ((rid (hash-ref msg "round_id" #f))
                   (sum (if rid (game:end-round! rid) #f)))
+             (if rid (evo:after-round! rid) #f)
              (if (hash? sum)
                (begin
                  (ws:send-json! conn sum)
@@ -88,3 +91,9 @@
 
 (define (ws:broadcast-json! s value)
   (ws:broadcast! s (json-encode value)))
+
+;; 进化器生效新规则时，把 rule_update 推给所有已连接页面。
+(define (ws:set-rule-notifier! s)
+  (rules:set-notifier!
+    (lambda (payload) (ws:broadcast-json! s payload)))
+  #t)

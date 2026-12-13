@@ -10,6 +10,7 @@
 (require "lib/profile")
 (require "lib/rules")
 (require "lib/store")
+(require "lib/evo/engine")
 
 (define WAVES-PER-ROUND 6)
 (define GAME-SESSIONS (hash))
@@ -94,19 +95,36 @@
          (base-fall (rules:fall-ms speed))
          (fall (if weak? (/ base-fall (rules:weak-slow)) base-fall))
          (size (if weak? (rules:weak-size) 1.0))
-         (focus (hash-ref (hash-ref (profile:profile) "settings" (hash)) "focus_keys" '())))
+         (focus (hash-ref (hash-ref (profile:profile) "settings" (hash)) "focus_keys" '()))
+         (dbl-share (if (>= stage 4)
+                      (exact->inexact (rules:param "bubble" "double-letter-share" 0.0))
+                      0.0))
+         (roll (random-float-simple))
+         (is-double (and (>= stage 4) (< roll dbl-share)))
+         (is-upper (and (>= stage 4) (not is-double)
+                        (< roll (+ dbl-share 0.10))))
+         (is-space (and (>= stage 4) (not is-double) (not is-upper)
+                        (< roll (+ dbl-share 0.14))))
+         (second (if is-double (game:weighted-pick keys (game:key-weights keys stage)) key))
+         (seq (cond (is-double (list key second))
+                    (is-space (list "space"))
+                    (else (list key))))
+         (kind (cond (is-double "double") (is-upper "upper")
+                     (is-space "space") (else "letter")))
+         (target (if is-space "space" key))
+         (fall* (if is-double (* fall 1.25) fall)))
     (hash "id" (game:bubble-id round-id wave i)
-          "expected" key
-          "sequence" (list key)
-          "shift" #f
-          "kind" (if (member key (game:allowed-specials stage)) "space" "letter")
+          "expected" target
+          "sequence" seq
+          "shift" (if is-upper #t #f)
+          "kind" kind
           "size" (util:round3 size)
-          "fall_ms" (inexact->exact (round fall))
+          "fall_ms" (inexact->exact (round fall*))
           "delay_ms" (+ 650 (random-integer-0 650))
           "weak" (if weak? #t #f)
           "focus" (if (member key focus) #t #f)
-          "finger" (curriculum:finger key)
-          "hand" (curriculum:hand key))))
+          "finger" (curriculum:finger target)
+          "hand" (curriculum:hand target))))
 
 (define (game:generate-wave round-id wave stage keys)
   (let* ((n (game:wave-size stage))
@@ -198,7 +216,9 @@
        (hash "type" "error" "error" "这一局还没开始哦"))
       ((or (not expected) (not pressed))
        (hash "type" "error" "error" "只练习单个字母、space 或 shift"))
-      ((not (member expected (profile:keys)))
+      ((not (or (member expected (profile:keys))
+                (and (>= (hash-ref session "stage" 1) 4)
+                     (string=? expected "space"))))
        (hash "type" "error" "error" "这个字母还没解锁"))
       (else
        (let* ((bubble (game:bubble-by-id session (hash-ref msg "bubble_id" "")))
@@ -237,7 +257,8 @@
                             "hit" hit
                             "rt_ms" rt)))
            (store:add-key-event! event)
-           (profile:record-event! event))
+           (profile:record-event! event)
+           (evo:on-key-event! event))
          (hash "type" "feedback"
                "hit" hit
                "expected" expected
