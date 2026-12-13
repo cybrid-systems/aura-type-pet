@@ -103,7 +103,16 @@
           "targets" (hash "low" (rules:target-low) "high" (rules:target-high))
           "weak_key_boost" (rules:param "spawn-policy" "weak-key-boost" 1.6)
           "weak_key_size" (rules:weak-size)
-          "weak_key_slow" (rules:weak-slow))))
+          "weak_key_slow" (rules:weak-slow)
+          "spawn_weights"
+          (let* ((ks (profile:keys))
+                 (ws (game:key-weights ks (hash-ref (profile:profile) "stage" 1)))
+                 (out (hash)))
+            (let loop ((xs ks) (vs ws))
+              (if (null? xs) out
+                  (begin
+                    (hash-set! out (car xs) (util:round3 (car vs)))
+                    (loop (cdr xs) (cdr vs)))))))))
 
 (define (http:rules-rollback req)
   (let ((res (evo:rollback! "manual-request")))
