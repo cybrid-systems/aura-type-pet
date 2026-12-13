@@ -1,0 +1,94 @@
+;; 课程模型单元测试：严格纯字母、5 阶段、解锁条件与指法。
+(require "tests/harness")
+(require "lib/curriculum")
+
+(define (stat attempts accuracy mastery)
+  (hash "attempts" attempts "hits" (inexact->exact (round (* attempts accuracy)))
+        "accuracy" accuracy "rt_ms" 800.0 "mastery" mastery))
+
+(define (all-ready accuracy mastery)
+  (let ((h (hash)))
+    (for-each (lambda (k) (hash-set! h k (stat 40 accuracy mastery)))
+              (curriculum:all-keys))
+    h))
+
+(t-group "validate")
+(t-check "a" (curriculum:validate-target "a") #t)
+(t-check "z" (curriculum:validate-target "z") #t)
+(t-check "space" (curriculum:validate-target "space") #t)
+(t-check "shift" (curriculum:validate-target "shift") #t)
+(t-check "A-rejected" (curriculum:validate-target "A") #f)
+(t-check "ab-rejected" (curriculum:validate-target "ab") #f)
+(t-check "hello-rejected" (curriculum:validate-target "hello") #f)
+(t-check "digit-rejected" (curriculum:validate-target "1") #f)
+(t-check "punct-rejected" (curriculum:validate-target "!") #f)
+(t-check "empty-rejected" (curriculum:validate-target "") #f)
+
+(t-group "stage1-batches")
+(t-check "batch1" (curriculum:stage-keys 1 1) (list "f" "j"))
+(t-check "batch2" (curriculum:stage-keys 1 2) (list "f" "j" "d" "k"))
+(t-check "batch3" (curriculum:stage-keys 1 3) (list "f" "j" "d" "k" "s" "l"))
+
+(t-group "stage2")
+(t-check "nine-keys" (length (curriculum:stage-keys 2 1)) 9)
+(t-true "has-g" (member "g" (curriculum:stage-keys 2 1)))
+(t-true "has-f" (member "f" (curriculum:stage-keys 2 1)))
+
+(t-group "stage3")
+(t-check "batch1-13" (length (curriculum:stage-keys 3 1)) 13)
+(t-check "batch5-26" (length (curriculum:stage-keys 3 5)) 26)
+(t-true "has-z" (member "z" (curriculum:stage-keys 3 5)))
+
+(t-group "fingers")
+(t-check "f" (curriculum:finger "f") "left-index")
+(t-check "j" (curriculum:finger "j") "right-index")
+(t-check "a" (curriculum:finger "a") "left-pinky")
+(t-check "l" (curriculum:finger "l") "right-ring")
+(t-check "space" (curriculum:finger "space") "thumb")
+
+(t-group "unlock-1-to-2")
+(let ((stats (hash)))
+  (for-each (lambda (k) (hash-set! stats k (stat 25 0.9 0.9)))
+            (list "f" "j" "d" "k" "s" "l"))
+  (let ((r (curriculum:check-unlock (hash "stage" 1 "batch" 3 "boss-wins" 0) stats)))
+    (t-check "stage" (hash-ref r "stage") 2)
+    (t-check "promoted" (hash-ref r "promoted") #t)))
+
+(t-group "unlock-2-to-3")
+(let ((stats (hash)))
+  (for-each (lambda (k) (hash-set! stats k (stat 16 0.85 0.85)))
+            (curriculum:stage-keys 2 1))
+  (t-check "stage"
+           (hash-ref (curriculum:check-unlock (hash "stage" 2 "batch" 1 "boss-wins" 0) stats) "stage")
+           3))
+
+(t-group "unlock-3-to-4")
+(let* ((stats (all-ready 0.82 0.82))
+       (missing (hash)))
+  (for-each (lambda (k) (hash-set! missing k (hash-ref stats k)))
+            (list "a" "b" "c"))
+  (t-check "needs-all-26"
+           (hash-ref (curriculum:check-unlock (hash "stage" 3 "batch" 5 "boss-wins" 0) missing) "stage")
+           3)
+  (t-check "all-26"
+           (hash-ref (curriculum:check-unlock (hash "stage" 3 "batch" 5 "boss-wins" 0) stats) "stage")
+           4))
+
+(t-group "unlock-4-to-5")
+(let* ((stats (all-ready 0.90 0.90)))
+  (hash-set! stats "shift" (stat 12 0.9 0.9))
+  (t-check "needs-3-boss"
+           (hash-ref (curriculum:check-unlock (hash "stage" 4 "batch" 1 "boss-wins" 2) stats) "stage")
+           4)
+  (t-check "boss+shift"
+           (hash-ref (curriculum:check-unlock (hash "stage" 4 "batch" 1 "boss-wins" 3) stats) "stage")
+           5))
+
+(t-group "stage-view")
+(let ((view (curriculum:stage-view (hash "stage" 2 "batch" 1))))
+  (t-check "five" (length view) 5)
+  (t-check "first-done" (hash-ref (list-ref view 0) "state") "done")
+  (t-check "second-current" (hash-ref (list-ref view 1) "state") "current")
+  (t-check "last-locked" (hash-ref (list-ref view 4) "state") "locked"))
+
+(t-done "curriculum_test.aura")

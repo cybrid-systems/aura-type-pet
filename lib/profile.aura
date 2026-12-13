@@ -1,0 +1,274 @@
+;; lib/profile.aura — 26 键画像、左右手平衡与混淆键对。
+;;
+;; 熟练度：mastery = 0.7 × accuracy + 0.3 × speed_score。
+;; speed_score 用该键反应时间相对个人中位数归一化，夹在 0~1。
+
+(require "std/string" all:)
+(require "std/list" all:)
+(require "std/time" all:)
+(require "lib/util")
+(require "lib/curriculum")
+(require "lib/store")
+
+(define PROFILE-STATE #f)
+(define RECENT-EVENTS '())
+(define RECENT-LIMIT 300)
+
+(define (profile:empty-stat)
+  (hash "attempts" 0 "hits" 0 "accuracy" 0.0 "rt_ms" 0.0 "mastery" 0.0
+        "shift_attempts" 0 "shift_hits" 0))
+
+(define (profile:all-stats-keys)
+  (append (curriculum:all-keys) (list "space" "shift")))
+
+(define (profile:init!)
+  (let ((p (store:profile))
+        (loaded (store:key-stats))
+        (stats (hash)))
+    (for-each (lambda (k)
+                (let ((row (hash-ref loaded k #f)))
+                  (hash-set! stats k (if (hash? row) row (profile:empty-stat)))))
+              (profile:all-stats-keys))
+    (set! PROFILE-STATE
+      (hash "profile" p
+            "stats" stats
+            "confusion" (store:confusions)
+            "event-count" 0
+            "last-round" #f))
+    (set! RECENT-EVENTS (reverse (store:recent-events RECENT-LIMIT)))
+    (profile:profile)))
+
+(define (profile:profile) (hash-ref PROFILE-STATE "profile"))
+(define (profile:stats) (hash-ref PROFILE-STATE "stats"))
+(define (profile:set-state! h) (set! PROFILE-STATE h))
+(define (profile:confusions-raw) (hash-ref PROFILE-STATE "confusion" '()))
+(define (profile:recent) RECENT-EVENTS)
+
+(define (profile:setting key default)
+  (let ((s (hash-ref (profile:profile) "settings" (hash))))
+    (hash-ref s key default)))
+
+(define (profile:pet-set! pet)
+  (if (member pet (list "dino" "owl" "otter"))
+    (let ((p (profile:profile)))
+      (hash-set! p "pet" pet)
+      (store:profile-save! p)
+      #t)
+    #f))
+
+(define (profile:settings-set! settings)
+  (let ((p (profile:profile)))
+    (hash-set! p "settings" settings)
+    (store:profile-save! p)
+    #t))
+
+(define (profile:settings-merge! patch)
+  (let ((s (hash-ref (profile:profile) "settings" (hash))))
+    (for-each (lambda (k) (hash-set! s k (hash-ref patch k)))
+              (hash-keys patch))
+    (profile:settings-set! s)
+    s))
+
+(define (profile:stage-set! stage batch)
+  (let ((p (profile:profile)))
+    (hash-set! p "stage" stage)
+    (hash-set! p "batch" batch)
+    (store:profile-save! p)
+    #t))
+
+(define (profile:keys) (curriculum:keys (profile:profile)))
+
+;; 统计更新（指数滑动平均），同时写回 store。
+(define (profile:update-key-stat! key hit rt-ms shift)
+  (let* ((stats (profile:stats))
+         (old (hash-ref stats key (profile:empty-stat)))
+         (attempts (+ (hash-ref old "attempts" 0) 1))
+         (hits (+ (hash-ref old "hits" 0) (if hit 1 0)))
+         (old-acc (hash-ref old "accuracy" 0.0))
+         (new-acc (if (= (hash-ref old "attempts" 0) 0)
+                    (if hit 1.0 0.0)
+                    (+ (* 0.8 old-acc) (if hit 0.2 0.0))))
+         (old-rt (hash-ref old "rt_ms" 0.0))
+         (rt (if (number? rt-ms) (max 0.0 (exact->inexact rt-ms)) 800.0))
+         (new-rt (if (= (hash-ref old "attempts" 0) 0)
+                   rt
+                   (+ (* 0.7 old-rt) (* 0.3 rt))))
+         (speed-score (util:clamp (/ (- 2600.0 (- new-rt 450.0)) 2600.0) 0.0 1.0))
+         (mastery (+ (* 0.7 new-acc) (* 0.3 speed-score)))
+         (shift-attempts (+ (hash-ref old "shift_attempts" 0) (if shift 1 0)))
+         (shift-hits (+ (hash-ref old "shift_hits" 0) (if (and shift hit) 1 0)))
+         (new (hash "attempts" attempts "hits" hits
+                    "accuracy" new-acc "rt_ms" new-rt "mastery" mastery
+                    "shift_attempts" shift-attempts "shift_hits" shift-hits)))
+    (hash-set! stats key new)
+    (store:save-key-stats! key new)
+    new))
+
+(define (profile:update-shift-stat! hit rt-ms)
+  (profile:update-key-stat! "shift" hit rt-ms #t))
+
+;; e: hash 至少含 expected pressed hit shift rt_ms
+(define (profile:record-event! e)
+  (let* ((expected (hash-ref e "expected"))
+         (pressed (hash-ref e "pressed"))
+         (hit (hash-ref e "hit" #f))
+         (shift (hash-ref e "shift" #f))
+         (rt (hash-ref e "rt_ms" 800)))
+    (profile:update-key-stat! expected hit rt shift)
+    (if (and shift (not (string=? expected "space")))
+      (profile:update-shift-stat! hit rt)
+      #f)
+    (if (and (not hit)
+             (not (string=? expected "space"))
+             (not (string=? pressed "space"))
+             (not (string=? pressed "shift"))
+             (not (string=? expected pressed)))
+      (begin
+        (store:bump-confusion! expected pressed)
+        (hash-set! PROFILE-STATE "confusion" (store:confusions)))
+      #f)
+    (set! RECENT-EVENTS
+      (let ((new (cons e RECENT-EVENTS)))
+        (if (> (length new) RECENT-LIMIT)
+          (take new RECENT-LIMIT)
+          new)))
+    (hash-set! PROFILE-STATE "event-count"
+               (+ (hash-ref PROFILE-STATE "event-count" 0) 1))
+    #t))
+
+(define (profile:median-rt)
+  (let ((rts (let loop ((ks (curriculum:all-keys)) (acc (list)))
+               (if (null? ks) acc
+                   (let ((row (hash-ref (profile:stats) (car ks) #f)))
+                     (if (and (hash? row) (>= (hash-ref row "attempts" 0) 2))
+                       (loop (cdr ks) (cons (hash-ref row "rt_ms" 0.0) acc))
+                       (loop (cdr ks) acc)))))))
+    (if (null? rts)
+      900.0
+      (let ((sorted (sort rts <)))
+        (list-ref sorted (quotient (length sorted) 2))))))
+
+(define (profile:weak? key row)
+  (and (hash? row)
+       (>= (hash-ref row "attempts" 0) 3)
+       (or (< (hash-ref row "mastery" 0.0) 0.55)
+           (> (hash-ref row "rt_ms" 0.0) (* 1.35 (profile:median-rt))))))
+
+(define (profile:weak-keys)
+  (let ((stats (profile:stats)))
+    (let loop ((ks (curriculum:all-keys)) (acc (list)))
+      (if (null? ks) acc
+          (let ((row (hash-ref stats (car ks) #f)))
+            (if (profile:weak? (car ks) row)
+              (loop (cdr ks) (cons (car ks) acc))
+              (loop (cdr ks) acc)))))))
+
+(define (profile:weak-score key)
+  (let ((row (hash-ref (profile:stats) key (profile:empty-stat))))
+    (if (profile:weak? key row) (- 1.0 (hash-ref row "mastery" 0.0)) 0.0)))
+
+(define (profile:hand-mastery hand)
+  (let loop ((ks (curriculum:all-keys)) (n 0) (sum 0.0))
+    (if (null? ks)
+      (if (= n 0) 0.5 (/ sum n))
+      (if (string=? (curriculum:hand (car ks)) hand)
+        (loop (cdr ks) (+ n 1)
+              (+ sum (hash-ref (hash-ref (profile:stats) (car ks) (profile:empty-stat))
+                               "mastery" 0.0)))
+        (loop (cdr ks) n sum)))))
+
+;; 左手平均熟练度 − 右手平均熟练度；正数表示右手较弱。
+(define (profile:balance)
+  (- (profile:hand-mastery "left") (profile:hand-mastery "right")))
+
+(define (profile:recent-accuracy n)
+  (let ((xs (if (> (length RECENT-EVENTS) n) (take RECENT-EVENTS n) RECENT-EVENTS)))
+    (if (null? xs)
+      0.5
+      (/ (let loop ((es xs) (hits 0))
+           (if (null? es) hits
+               (loop (cdr es) (+ hits (if (hash-ref (car es) "hit" #f) 1 0)))))
+         (length xs)))))
+
+(define (profile:recent-count n)
+  (let ((len (length RECENT-EVENTS)))
+    (if (> len n) n len)))
+
+(define (profile:consecutive-misses)
+  (let loop ((es RECENT-EVENTS) (n 0))
+    (cond ((null? es) n)
+          ((hash-ref (car es) "hit" #f) n)
+          (else (loop (cdr es) (+ n 1))))))
+
+(define (profile:confusion-pairs)
+  (let ((counts (hash)))
+    (for-each
+      (lambda (row)
+        (let ((a (hash-ref row "expected" ""))
+              (b (hash-ref row "pressed" ""))
+              (c (hash-ref row "count" 0)))
+          (if (and (not (string=? a b))
+                   (curriculum:validate-target a)
+                   (not (string=? a "space"))
+                   (not (string=? a "shift"))
+                   (curriculum:validate-target b)
+                   (not (string=? b "space"))
+                   (not (string=? b "shift")))
+            (let* ((pair (if (string<? a b) (string-append a "|" b) (string-append b "|" a)))
+                   (old (hash-ref counts pair 0)))
+              (hash-set! counts pair (+ old c)))
+            #f)))
+      (profile:confusions-raw))
+    (let loop ((keys (hash-keys counts)) (acc (list)))
+      (if (null? keys) (sort acc (lambda (x y) (> (hash-ref x "count" 0) (hash-ref y "count" 0))))
+          (let* ((pair (car keys))
+                 (parts (string-split pair "|"))
+                 (a (car parts)) (b (car (cdr parts)))
+                 (c (hash-ref counts pair 0)))
+            (loop (cdr keys)
+                  (cons (hash "a" a "b" b "count" c
+                              "trained" (>= c 3)
+                              "label" (string-append a " 和 " b))
+                        acc)))))))
+
+(define (profile:confusion-letters)
+  (let ((out (hash)))
+    (for-each (lambda (p)
+                (if (hash-ref p "trained" #f)
+                  (begin (hash-set! out (hash-ref p "a") #t)
+                         (hash-set! out (hash-ref p "b") #t))
+                  #f))
+              (profile:confusion-pairs))
+    (hash-keys out)))
+
+(define (profile:boss-wins)
+  (hash-ref (store:rounds-summary) "boss_wins" 0))
+
+(define (profile:maybe-advance!)
+  (let* ((p (profile:profile))
+         (res (curriculum:evaluate p (profile:stats) (profile:boss-wins))))
+    (if (hash-ref res "changed" #f)
+      (begin
+        (profile:stage-set! (hash-ref res "stage") (hash-ref res "batch"))
+        (hash-set! PROFILE-STATE "last-round" res)
+        res)
+      res)))
+
+(define (profile:stats-json)
+  (let ((out (hash)))
+    (for-each
+      (lambda (k)
+        (let ((row (hash-ref (profile:stats) k (profile:empty-stat))))
+          (hash-set! out k
+            (hash "attempts" (hash-ref row "attempts" 0)
+                  "hits" (hash-ref row "hits" 0)
+                  "accuracy" (util:round3 (hash-ref row "accuracy" 0.0))
+                  "rt_ms" (util:round3 (hash-ref row "rt_ms" 0.0))
+                  "mastery" (util:round3 (hash-ref row "mastery" 0.0))
+                  "weak" (profile:weak? k row)
+                  "finger" (curriculum:finger k)
+                  "hand" (curriculum:hand k)
+                  "shift_attempts" (hash-ref row "shift_attempts" 0)
+                  "shift_hits" (hash-ref row "shift_hits" 0)))))
+      (profile:all-stats-keys))
+    out))

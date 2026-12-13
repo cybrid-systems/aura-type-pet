@@ -1,0 +1,558 @@
+;; lib/store.aura — 成长存档。优先 SQLite；FFI/SQLite 不可用时优雅降级为
+;; 原子写入的 JSON 存档（先写 .tmp，再 rename），接口对上层保持一致。
+;;
+;; 所有用户输入都通过参数绑定进入 SQLite，绝不拼接。
+
+(require "std/string" all:)
+(require "std/list" all:)
+(require "std/time" all:)
+(require "std/fs" all:)
+(require "lib/util")
+(require "lib/db")
+
+(define STORE #f)
+(define PROFILE-ID 1)
+
+(define (store:mode) (if (hash? STORE) (hash-ref STORE "mode" "none") "none"))
+(define (store:path) (if (hash? STORE) (hash-ref STORE "path" "") ""))
+(define (store:reason) (if (hash? STORE) (hash-ref STORE "reason" "") ""))
+
+;; ── JSON 兜底状态 ────────────────────────────────────────────
+
+(define (store:json-default)
+  (hash "schema_version" 1
+        "profiles" (list)
+        "rounds" (list)
+        "key_events" (list)
+        "key_stats" (list)
+        "confusion" (list)
+        "rule_versions" (list)
+        "evo_log" (list)
+        "stickers" (list)
+        "counters" (hash "round" 0 "event" 0 "log" 0)))
+
+(define (store:json-state) (hash-ref STORE "state"))
+(define (store:json-array key)
+  (let ((v (hash-ref (store:json-state) key '())))
+    (if (pair? v) v '())))
+
+(define (store:json-save!)
+  (let* ((path (hash-ref STORE "json-path"))
+         (tmp (string-append path ".tmp")))
+    (let ((r (file-write tmp (json-encode (store:json-state)))))
+      (if (error? r)
+        (error (string-append "store: JSON 存档写入失败: " (format "~a" r)))
+        (file-rename tmp path)))))
+
+(define (store:json-push! key value)
+  (let ((state (store:json-state)))
+    (hash-set! state key (append (store:json-array key) (list value)))
+    value))
+
+(define (store:json-next-id! name)
+  (let* ((state (store:json-state))
+         (counters (hash-ref state "counters" (hash)))
+         (v (+ (hash-ref counters name 0) 1)))
+    (hash-set! counters name v)
+    (hash-set! state "counters" counters)
+    v))
+
+;; ── schema ───────────────────────────────────────────────────
+
+(define store:schema
+  (string-append
+    "CREATE TABLE IF NOT EXISTS schema_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS profiles("
+    " id INTEGER PRIMARY KEY, pet TEXT NOT NULL, stage INTEGER NOT NULL DEFAULT 1,"
+    " batch INTEGER NOT NULL DEFAULT 1, created_at_ms INTEGER NOT NULL,"
+    " settings_json TEXT NOT NULL DEFAULT '{}');"
+    "CREATE TABLE IF NOT EXISTS rounds("
+    " id INTEGER PRIMARY KEY, profile_id INTEGER NOT NULL, stage INTEGER NOT NULL,"
+    " started_at_ms INTEGER NOT NULL, ended_at_ms INTEGER, hits INTEGER DEFAULT 0,"
+    " misses INTEGER DEFAULT 0, boss_woken INTEGER DEFAULT 0, rule_version INTEGER);"
+    "CREATE TABLE IF NOT EXISTS key_events("
+    " id INTEGER PRIMARY KEY, round_id INTEGER NOT NULL, bubble_id TEXT,"
+    " expected TEXT NOT NULL, pressed TEXT NOT NULL, shift INTEGER NOT NULL DEFAULT 0,"
+    " shown_at_ms INTEGER NOT NULL, pressed_at_ms INTEGER NOT NULL, hit INTEGER NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS key_stats("
+    " profile_id INTEGER NOT NULL, key TEXT NOT NULL, attempts INTEGER DEFAULT 0,"
+    " hits INTEGER DEFAULT 0, accuracy REAL DEFAULT 0, rt_ms REAL DEFAULT 0,"
+    " mastery REAL DEFAULT 0, shift_attempts INTEGER DEFAULT 0,"
+    " shift_hits INTEGER DEFAULT 0, PRIMARY KEY (profile_id, key));"
+    "CREATE TABLE IF NOT EXISTS confusion("
+    " profile_id INTEGER NOT NULL, expected TEXT NOT NULL, pressed TEXT NOT NULL,"
+    " count INTEGER NOT NULL, PRIMARY KEY (profile_id, expected, pressed));"
+    "CREATE TABLE IF NOT EXISTS rule_versions("
+    " version INTEGER PRIMARY KEY, profile_id INTEGER NOT NULL, rules_sexpr TEXT NOT NULL,"
+    " parent_version INTEGER, decision TEXT NOT NULL, created_at_ms INTEGER NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS evo_log("
+    " id INTEGER PRIMARY KEY, profile_id INTEGER NOT NULL, ts_ms INTEGER NOT NULL,"
+    " decision TEXT NOT NULL, reason TEXT NOT NULL, plain_text TEXT NOT NULL,"
+    " old_version INTEGER, new_version INTEGER, evidence_json TEXT);"
+    "CREATE TABLE IF NOT EXISTS stickers("
+    " profile_id INTEGER NOT NULL, sticker TEXT NOT NULL, unlocked_at_ms INTEGER NOT NULL,"
+    " PRIMARY KEY (profile_id, sticker));"
+    "CREATE INDEX IF NOT EXISTS idx_events_round ON key_events(round_id);"
+    "CREATE INDEX IF NOT EXISTS idx_events_expected ON key_events(expected);"
+    "CREATE INDEX IF NOT EXISTS idx_log_ts ON evo_log(ts_ms);"
+    "INSERT OR REPLACE INTO schema_meta(key,value) VALUES('schema_version','1');"))
+
+(define (store:init! path)
+  (let ((engine (util:getenv "TYPE_PET_DB_ENGINE" "sqlite")))
+    (if (string=? engine "json")
+      (store:init-json! path "按配置强制使用 JSON 存档")
+      (let ((d (db:open path)))
+        (if (string=? (hash-ref d "mode" "none") "sqlite")
+          (begin
+            (db:exec "PRAGMA journal_mode=WAL")
+            (db:exec "PRAGMA foreign_keys=ON")
+            (db:exec store:schema)
+            (set! STORE (hash "mode" "sqlite" "path" path "db" d))
+            (store:ensure-profile!)
+            (store:mode))
+          (store:init-json! (string-append path ".json")
+                            (hash-ref d "reason" "SQLite 不可用，已改用 JSON 原子存档")))))))
+
+(define (store:init-json! path reason)
+  (let* ((existing (if (file-exists? path) (try (json-parse (file-read path)) (catch (e) #f)) #f))
+         (state (if (hash? existing) existing (store:json-default))))
+    (for-each
+      (lambda (k)
+        (if (not (pair? (hash-ref state k #f)))
+          (hash-set! state k (hash-ref (store:json-default) k))))
+      (list "profiles" "rounds" "key_events" "key_stats" "confusion"
+            "rule_versions" "evo_log" "stickers"))
+    (if (not (hash? (hash-ref state "counters" #f)))
+      (hash-set! state "counters" (hash-ref (store:json-default) "counters")))
+    (hash-set! state "schema_version" 1)
+    (set! STORE (hash "mode" "json" "path" path "json-path" path
+                      "state" state "reason" reason))
+    (store:json-save!)
+    (store:ensure-profile!)
+    (store:mode)))
+
+(define (store:close)
+  (if (string=? (store:mode) "sqlite")
+    (begin (db:close) (set! STORE #f) #t)
+    #f))
+
+;; ── profiles ─────────────────────────────────────────────────
+
+(define (store:default-settings)
+  (hash "focus_keys" (list) "max_speed" 0.78))
+
+(define (store:parse-settings text)
+  (let ((v (try (json-parse text) (catch (e) #f))))
+    (if (hash? v) v (store:default-settings))))
+
+(define (store:profile-row->profile row)
+  (hash "id" (hash-ref row "id" 1)
+        "pet" (hash-ref row "pet" "dino")
+        "stage" (hash-ref row "stage" 1)
+        "batch" (hash-ref row "batch" 1)
+        "created_at_ms" (hash-ref row "created_at_ms" (util:now-ms))
+        "settings" (let ((s (hash-ref row "settings" #f)))
+                     (if (hash? s) s
+                       (store:parse-settings (hash-ref row "settings_json" "{}"))))))
+
+(define (store:ensure-profile!)
+  (if (string=? (store:mode) "sqlite")
+    (let ((row (db:query-one "SELECT id FROM profiles WHERE id=1" '())))
+      (if (not (hash? row))
+        (db:run
+          "INSERT INTO profiles(id,pet,stage,batch,created_at_ms,settings_json) VALUES(1,?1,1,1,?2,?3)"
+          (list "dino" (util:now-ms) (json-encode (store:default-settings))))))
+    (if (null? (store:json-array "profiles"))
+      (begin
+        (store:json-push! "profiles"
+          (hash "id" 1 "pet" "dino" "stage" 1 "batch" 1
+                "created_at_ms" (util:now-ms)
+                "settings" (store:default-settings)))
+        (store:json-save!)
+        #t)
+      #f)))
+
+(define (store:profile)
+  (if (string=? (store:mode) "sqlite")
+    (let ((row (db:query-one
+                 "SELECT id,pet,stage,batch,created_at_ms,settings_json FROM profiles WHERE id=1"
+                 '())))
+      (if (hash? row)
+        (store:profile-row->profile row)
+        (begin (store:ensure-profile!) (store:profile))))
+    (let loop ((rows (store:json-array "profiles")))
+      (cond ((null? rows) (store:ensure-profile!) (store:profile))
+            ((= (hash-ref (car rows) "id" 0) 1)
+             (store:profile-row->profile (car rows)))
+            (else (loop (cdr rows)))))))
+
+(define (store:profile-save! p)
+  (if (string=? (store:mode) "sqlite")
+    (db:run
+      "UPDATE profiles SET pet=?1,stage=?2,batch=?3,settings_json=?4 WHERE id=1"
+      (list (hash-ref p "pet" "dino")
+            (hash-ref p "stage" 1)
+            (hash-ref p "batch" 1)
+            (json-encode (hash-ref p "settings" (store:default-settings)))))
+    (let ((state (store:json-state)))
+      (hash-set! state "profiles"
+        (map (lambda (row)
+               (if (= (hash-ref row "id" 0) 1)
+                 (hash "id" 1
+                       "pet" (hash-ref p "pet" "dino")
+                       "stage" (hash-ref p "stage" 1)
+                       "batch" (hash-ref p "batch" 1)
+                       "created_at_ms" (hash-ref row "created_at_ms" (util:now-ms))
+                       "settings" (hash-ref p "settings" (store:default-settings)))
+                 row))
+             (store:json-array "profiles")))
+      (store:json-save!)))
+  #t)
+
+;; ── rounds ───────────────────────────────────────────────────
+
+(define (store:round-start! stage rule-version)
+  (if (string=? (store:mode) "sqlite")
+    (db:run
+      "INSERT INTO rounds(profile_id,stage,started_at_ms,rule_version) VALUES(1,?1,?2,?3)"
+      (list stage (util:now-ms) rule-version))
+    (let ((id (store:json-next-id! "round")))
+      (store:json-push! "rounds"
+        (hash "id" id "profile_id" 1 "stage" stage
+              "started_at_ms" (util:now-ms) "ended_at_ms" #f
+              "hits" 0 "misses" 0 "boss_woken" 0 "rule_version" rule-version))
+      (store:json-save!)
+      id)))
+
+(define (store:round-end! id hits misses boss-woken rule-version)
+  (if (string=? (store:mode) "sqlite")
+    (db:run
+      "UPDATE rounds SET ended_at_ms=?1,hits=?2,misses=?3,boss_woken=?4,rule_version=?5 WHERE id=?6"
+      (list (util:now-ms) hits misses (if boss-woken 1 0) rule-version id))
+    (let ((state (store:json-state)))
+      (hash-set! state "rounds"
+        (map (lambda (r)
+               (if (= (hash-ref r "id" 0) id)
+                 (hash "id" id "profile_id" 1 "stage" (hash-ref r "stage" 1)
+                       "started_at_ms" (hash-ref r "started_at_ms" (util:now-ms))
+                       "ended_at_ms" (util:now-ms)
+                       "hits" hits "misses" misses
+                       "boss_woken" (if boss-woken 1 0)
+                       "rule_version" rule-version)
+                 r))
+             (store:json-array "rounds")))
+      (store:json-save!)))
+  #t)
+
+(define (store:rounds-summary)
+  (if (string=? (store:mode) "sqlite")
+    (let ((row (db:query-one
+                 (string-append "SELECT COUNT(*) AS rounds,"
+                   " COALESCE(SUM(boss_woken),0) AS boss_wins,"
+                   " COALESCE(SUM(ended_at_ms-started_at_ms),0) AS total_ms FROM rounds")
+                 '())))
+      (hash "rounds" (hash-ref row "rounds" 0)
+            "boss_wins" (hash-ref row "boss_wins" 0)
+            "total_ms" (hash-ref row "total_ms" 0)))
+    (let loop ((rs (store:json-array "rounds")) (n 0) (boss 0) (ms 0))
+      (if (null? rs)
+        (hash "rounds" n "boss_wins" boss "total_ms" ms)
+        (let ((r (car rs)))
+          (loop (cdr rs) (+ n 1)
+                (+ boss (if (= (hash-ref r "boss_woken" 0) 1) 1 0))
+                (+ ms (let ((e (hash-ref r "ended_at_ms" 0)))
+                        (if (number? e) (- e (hash-ref r "started_at_ms" 0)) 0)))))))))
+
+(define (store:recent-rounds n)
+  (if (string=? (store:mode) "sqlite")
+    (db:query
+      "SELECT id,stage,started_at_ms,ended_at_ms,hits,misses,boss_woken FROM rounds ORDER BY id DESC LIMIT ?1"
+      (list n))
+    (let ((rs (reverse (store:json-array "rounds"))))
+      (let loop ((xs rs) (i 0) (acc (list)))
+        (if (or (null? xs) (>= i n))
+            acc
+            (loop (cdr xs) (+ i 1) (cons (car xs) acc)))))))
+
+;; ── key events ───────────────────────────────────────────────
+
+(define (store:add-key-event! e)
+  (let ((id
+          (if (string=? (store:mode) "sqlite")
+            (db:run
+              (string-append
+                "INSERT INTO key_events(round_id,bubble_id,expected,pressed,shift,"
+                "shown_at_ms,pressed_at_ms,hit) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")
+              (list (hash-ref e "round_id")
+                    (hash-ref e "bubble_id" "")
+                    (hash-ref e "expected")
+                    (hash-ref e "pressed")
+                    (if (hash-ref e "shift" #f) 1 0)
+                    (hash-ref e "shown_at_ms" 0)
+                    (hash-ref e "pressed_at_ms" 0)
+                    (if (hash-ref e "hit" #f) 1 0)))
+            (let ((id (store:json-next-id! "event")))
+              (store:json-push! "key_events"
+                (hash "id" id
+                      "round_id" (hash-ref e "round_id")
+                      "bubble_id" (hash-ref e "bubble_id" "")
+                      "expected" (hash-ref e "expected")
+                      "pressed" (hash-ref e "pressed")
+                      "shift" (if (hash-ref e "shift" #f) 1 0)
+                      "shown_at_ms" (hash-ref e "shown_at_ms" 0)
+                      "pressed_at_ms" (hash-ref e "pressed_at_ms" 0)
+                      "hit" (if (hash-ref e "hit" #f) 1 0)))
+              (store:json-save!)
+              id))))
+    id))
+
+(define (store:recent-events n)
+  (if (string=? (store:mode) "sqlite")
+    (db:query
+      (string-append "SELECT id,round_id,bubble_id,expected,pressed,shift,"
+        "shown_at_ms,pressed_at_ms,hit FROM key_events ORDER BY id DESC LIMIT ?1")
+      (list n))
+    (let ((rows (reverse (store:json-array "key_events"))))
+      (let loop ((rs rows) (i 0) (acc (list)))
+        (if (or (null? rs) (>= i n)) acc
+            (loop (cdr rs) (+ i 1) (cons (car rs) acc)))))))
+
+;; ── key stats ────────────────────────────────────────────────
+
+(define (store:stat-row r)
+  (hash "attempts" (hash-ref r "attempts" 0)
+        "hits" (hash-ref r "hits" 0)
+        "accuracy" (hash-ref r "accuracy" 0.0)
+        "rt_ms" (hash-ref r "rt_ms" 0.0)
+        "mastery" (hash-ref r "mastery" 0.0)
+        "shift_attempts" (hash-ref r "shift_attempts" 0)
+        "shift_hits" (hash-ref r "shift_hits" 0)))
+
+(define (store:key-stats)
+  (let ((rows (if (string=? (store:mode) "sqlite")
+                (db:query
+                  (string-append "SELECT key,attempts,hits,accuracy,rt_ms,mastery,"
+                    "shift_attempts,shift_hits FROM key_stats WHERE profile_id=1")
+                  '())
+                (store:json-array "key_stats"))))
+    (let ((h (hash)))
+      (for-each (lambda (r)
+                  (hash-set! h (hash-ref r "key") (store:stat-row r)))
+                rows)
+      h)))
+
+(define (store:save-key-stats! key s)
+  (if (string=? (store:mode) "sqlite")
+    (db:run
+      (string-append
+        "INSERT INTO key_stats(profile_id,key,attempts,hits,accuracy,rt_ms,mastery,"
+        "shift_attempts,shift_hits) VALUES(1,?1,?2,?3,?4,?5,?6,?7,?8) "
+        "ON CONFLICT(profile_id,key) DO UPDATE SET attempts=?2,hits=?3,accuracy=?4,"
+        "rt_ms=?5,mastery=?6,shift_attempts=?7,shift_hits=?8")
+      (list key
+            (hash-ref s "attempts" 0)
+            (hash-ref s "hits" 0)
+            (exact->inexact (hash-ref s "accuracy" 0.0))
+            (exact->inexact (hash-ref s "rt_ms" 0.0))
+            (exact->inexact (hash-ref s "mastery" 0.0))
+            (hash-ref s "shift_attempts" 0)
+            (hash-ref s "shift_hits" 0)))
+    (let ((state (store:json-state)))
+      (hash-set! state "key_stats"
+        (let loop ((rows (store:json-array "key_stats")) (acc (list)) (done #f))
+          (cond
+            ((null? rows)
+             (if done acc
+               (cons (hash "key" key "profile_id" 1
+                           "attempts" (hash-ref s "attempts" 0)
+                           "hits" (hash-ref s "hits" 0)
+                           "accuracy" (hash-ref s "accuracy" 0.0)
+                           "rt_ms" (hash-ref s "rt_ms" 0.0)
+                           "mastery" (hash-ref s "mastery" 0.0)
+                           "shift_attempts" (hash-ref s "shift_attempts" 0)
+                           "shift_hits" (hash-ref s "shift_hits" 0))
+                     acc)))
+            ((string=? (hash-ref (car rows) "key" "") key)
+             (loop (cdr rows)
+                   (cons (hash "key" key "profile_id" 1
+                               "attempts" (hash-ref s "attempts" 0)
+                               "hits" (hash-ref s "hits" 0)
+                               "accuracy" (hash-ref s "accuracy" 0.0)
+                               "rt_ms" (hash-ref s "rt_ms" 0.0)
+                               "mastery" (hash-ref s "mastery" 0.0)
+                               "shift_attempts" (hash-ref s "shift_attempts" 0)
+                               "shift_hits" (hash-ref s "shift_hits" 0))
+                         acc)
+                   #t))
+            (else (loop (cdr rows) (cons (car rows) acc) done)))))
+      (store:json-save!)))
+  #t)
+
+;; ── confusion pairs ──────────────────────────────────────────
+
+(define (store:bump-confusion! expected pressed)
+  (if (string=? (store:mode) "sqlite")
+    (db:run
+      (string-append "INSERT INTO confusion(profile_id,expected,pressed,count) VALUES(1,?1,?2,1)"
+        " ON CONFLICT(profile_id,expected,pressed) DO UPDATE SET count=count+1")
+      (list expected pressed))
+    (let ((state (store:json-state)))
+      (hash-set! state "confusion"
+        (let loop ((rows (store:json-array "confusion")) (acc (list)) (done #f))
+          (cond
+            ((null? rows)
+             (if done acc
+               (cons (hash "expected" expected "pressed" pressed "count" 1) acc)))
+            ((and (string=? (hash-ref (car rows) "expected" "") expected)
+                  (string=? (hash-ref (car rows) "pressed" "") pressed))
+             (loop (cdr rows)
+                   (cons (hash "expected" expected "pressed" pressed
+                               "count" (+ 1 (hash-ref (car rows) "count" 0)))
+                         acc)
+                   #t))
+            (else (loop (cdr rows) (cons (car rows) acc) done)))))
+      (store:json-save!)))
+  #t)
+
+(define (store:confusions)
+  (if (string=? (store:mode) "sqlite")
+    (db:query "SELECT expected,pressed,count FROM confusion WHERE profile_id=1 ORDER BY count DESC" '())
+    (let ((rows (store:json-array "confusion")))
+      (sort rows (lambda (a b) (> (hash-ref a "count" 0) (hash-ref b "count" 0)))))))
+
+;; ── stickers ─────────────────────────────────────────────────
+
+(define (store:add-sticker! name)
+  (if (string=? (store:mode) "sqlite")
+    (let ((row (db:query-one "SELECT sticker FROM stickers WHERE profile_id=1 AND sticker=?1"
+                             (list name))))
+      (if (hash? row)
+        #f
+        (begin
+          (db:run "INSERT INTO stickers(profile_id,sticker,unlocked_at_ms) VALUES(1,?1,?2)"
+                  (list name (util:now-ms)))
+          #t)))
+    (let ((rows (store:json-array "stickers")))
+      (if (let loop ((rs rows))
+            (cond ((null? rs) #f)
+                  ((string=? (hash-ref (car rs) "sticker" "") name) #t)
+                  (else (loop (cdr rs)))))
+        #f
+        (begin
+          (store:json-push! "stickers" (hash "sticker" name "unlocked_at_ms" (util:now-ms)))
+          (store:json-save!)
+          #t)))))
+
+(define (store:sticker-list)
+  (if (string=? (store:mode) "sqlite")
+    (map (lambda (r) (hash-ref r "sticker"))
+         (db:query "SELECT sticker FROM stickers WHERE profile_id=1 ORDER BY unlocked_at_ms" '()))
+    (map (lambda (r) (hash-ref r "sticker")) (store:json-array "stickers"))))
+
+;; ── rule versions ────────────────────────────────────────────
+
+(define (store:rule-add! version rules parent decision)
+  (if (string=? (store:mode) "sqlite")
+    (db:run
+      (string-append "INSERT OR REPLACE INTO rule_versions(version,profile_id,rules_sexpr,"
+        "parent_version,decision,created_at_ms) VALUES(?1,1,?2,?3,?4,?5)")
+      (list version rules parent decision (util:now-ms)))
+    (begin
+      (let ((state (store:json-state)))
+        (hash-set! state "rule_versions"
+          (cons (hash "version" version "profile_id" 1 "rules_sexpr" rules
+                      "parent_version" parent "decision" decision
+                      "created_at_ms" (util:now-ms))
+                (store:json-array "rule_versions")))
+        (store:json-save!))
+      version)))
+
+(define (store:rule-get version)
+  (if (string=? (store:mode) "sqlite")
+    (db:query-one
+      "SELECT version,rules_sexpr,parent_version,decision,created_at_ms FROM rule_versions WHERE version=?1"
+      (list version))
+    (let loop ((rs (store:json-array "rule_versions")))
+      (cond ((null? rs) #f)
+            ((= (hash-ref (car rs) "version" -1) version) (car rs))
+            (else (loop (cdr rs)))))))
+
+(define (store:rule-latest)
+  (if (string=? (store:mode) "sqlite")
+    (db:query-one
+      (string-append "SELECT version,rules_sexpr,parent_version,decision,created_at_ms"
+        " FROM rule_versions WHERE profile_id=1 ORDER BY version DESC LIMIT 1")
+      '())
+    (let loop ((rs (store:json-array "rule_versions")))
+      (if (null? rs) #f
+          (let ((best (loop (cdr rs))))
+            (if (and (hash? best)
+                     (>= (hash-ref best "version" 0) (hash-ref (car rs) "version" 0)))
+              best
+              (car rs)))))))
+
+(define (store:rule-previous version)
+  (if (string=? (store:mode) "sqlite")
+    (db:query-one
+      (string-append "SELECT version,rules_sexpr,parent_version,decision,created_at_ms"
+        " FROM rule_versions WHERE profile_id=1 AND version<?1 ORDER BY version DESC LIMIT 1")
+      (list version))
+    (let loop ((rs (store:json-array "rule_versions")) (best #f))
+      (cond
+        ((null? rs) best)
+        ((< (hash-ref (car rs) "version" 0) version)
+         (if (or (not (hash? best))
+                 (> (hash-ref (car rs) "version" 0) (hash-ref best "version" 0)))
+           (loop (cdr rs) (car rs))
+           (loop (cdr rs) best)))
+        (else (loop (cdr rs) best))))))
+
+(define (store:rule-list n)
+  (if (string=? (store:mode) "sqlite")
+    (db:query
+      (string-append "SELECT version,rules_sexpr,parent_version,decision,created_at_ms"
+        " FROM rule_versions WHERE profile_id=1 ORDER BY version DESC LIMIT ?1")
+      (list n))
+    (let ((rs (sort (store:json-array "rule_versions")
+                         (lambda (a b) (> (hash-ref a "version" 0) (hash-ref b "version" 0))))))
+      (let loop ((xs rs) (i 0) (acc (list)))
+        (if (or (null? xs) (>= i n)) acc
+            (loop (cdr xs) (+ i 1) (cons (car xs) acc)))))))
+
+;; ── evolution log ────────────────────────────────────────────
+
+(define (store:log-add! record)
+  (if (string=? (store:mode) "sqlite")
+    (db:run
+      (string-append "INSERT INTO evo_log(profile_id,ts_ms,decision,reason,plain_text,"
+        "old_version,new_version,evidence_json) VALUES(1,?1,?2,?3,?4,?5,?6,?7)")
+      (list (hash-ref record "ts_ms" (util:now-ms))
+            (hash-ref record "decision")
+            (hash-ref record "reason" "")
+            (hash-ref record "plain_text" "")
+            (hash-ref record "old_version" #f)
+            (hash-ref record "new_version" #f)
+            (hash-ref record "evidence_json" "{}")))
+    (let ((id (store:json-next-id! "log")))
+      (store:json-push! "evo_log"
+        (hash "id" id
+              "ts_ms" (hash-ref record "ts_ms" (util:now-ms))
+              "decision" (hash-ref record "decision")
+              "reason" (hash-ref record "reason" "")
+              "plain_text" (hash-ref record "plain_text" "")
+              "old_version" (hash-ref record "old_version" #f)
+              "new_version" (hash-ref record "new_version" #f)
+              "evidence_json" (hash-ref record "evidence_json" "{}")))
+      (store:json-save!)
+      id)))
+
+(define (store:log-list n)
+  (if (string=? (store:mode) "sqlite")
+    (db:query
+      (string-append "SELECT id,ts_ms,decision,reason,plain_text,old_version,new_version,"
+        "evidence_json FROM evo_log WHERE profile_id=1 ORDER BY id DESC LIMIT ?1")
+      (list n))
+    (let ((rs (reverse (store:json-array "evo_log"))))
+      (let loop ((xs rs) (i 0) (acc (list)))
+        (if (or (null? xs) (>= i n)) acc
+            (loop (cdr xs) (+ i 1) (cons (car xs) acc)))))))

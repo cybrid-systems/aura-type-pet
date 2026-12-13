@@ -1,0 +1,10 @@
+name = "aura-type-pet"
+entry = "main.aura"
+preset = "dev"
+out = "out"
+
+# 《泡泡宠物打字大冒险》运行在 Aura 单进程里：HTTP 静态资源 + JSON 接口，
+# WebSocket 实时通道，libsqlite3 通过 std/ffi 访问。
+# run.sh 会在启动时补齐 network/ffi/mutate:rebind 与 data/ 写权限。
+[dependencies]
+aura = "nightly"

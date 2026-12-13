@@ -1,0 +1,311 @@
+;; lib/game.aura — 单局计划、波次与按键判定。
+;;
+;; 服务端是“游戏大脑”：每波泡泡只从当前阶段已解锁键集合里出，
+;; 弱键/混淆键按活规则加权；客户端只负责画面与时间轴。
+
+(require "std/string" all:)
+(require "std/list" all:)
+(require "lib/util")
+(require "lib/curriculum")
+(require "lib/profile")
+(require "lib/rules")
+(require "lib/store")
+
+(define WAVES-PER-ROUND 6)
+(define GAME-SESSIONS (hash))
+
+(define (game:session round-id)
+  (hash-ref GAME-SESSIONS round-id #f))
+
+(define (game:put-session! round-id s)
+  (hash-set! GAME-SESSIONS round-id s)
+  s)
+
+(define (game:wave-size stage)
+  (if (= stage 1)
+    (+ 6 (random-integer-0 3))
+    (+ 8 (random-integer-0 5))))
+
+;; 不依赖 std/random 生成器的小随机数；波次长度不需要可复现。
+(define (random-integer-0 n)
+  (if (<= n 0) 0
+      (inexact->exact (floor (* n (random-float-simple))))))
+
+(define game:rng-state 987654321)
+
+(define (random-float-simple)
+  (set! game:rng-state (modulo (+ (* 1103515245 game:rng-state) 12345) 2147483648))
+  (/ (exact->inexact game:rng-state) 2147483648.0))
+
+(define (game:seed! n) (set! game:rng-state (modulo (+ n 12345) 2147483648)))
+
+;; ── 加权出题 ─────────────────────────────────────────────────
+
+(define (game:allowed-specials stage)
+  (if (>= stage 4) (list "space") '()))
+
+(define (game:key-weights keys stage)
+  (let* ((weak (profile:weak-keys))
+         (confusion (profile:confusion-letters))
+         (focus (hash-ref (hash-ref (profile:profile) "settings" (hash)) "focus_keys" '()))
+         (weak-boost (rules:param "spawn-policy" "weak-key-boost" 1.6))
+         (conf-boost (rules:param "spawn-policy" "confusion-pair-boost" 1.4))
+         (new-share (rules:param "spawn-policy" "new-key-share" 0.25))
+         (stats (profile:stats))
+         (balance (profile:balance)))
+    (map (lambda (k)
+           (let* ((row (hash-ref stats k #f))
+                  (mastery (if (hash? row) (hash-ref row "mastery" 0.0) 0.0))
+                  (w (cond
+                       ((member k weak) (* 1.0 weak-boost))
+                       ((member k confusion) (* 1.0 conf-boost))
+                       ((member k focus) 2.5)
+                       (else 1.0))))
+             (* w
+                (cond
+                  ((and (> balance 0.12) (string=? (curriculum:hand k) "right")) 1.15)
+                  ((and (< balance -0.12) (string=? (curriculum:hand k) "left")) 1.15)
+                  (else 1.0))
+                (if (and (> mastery 0.85) (> new-share 0.0)) 0.85 1.0))))
+         keys)))
+
+(define (game:weighted-pick keys weights)
+  (let ((total (let loop ((ws weights) (s 0.0))
+                 (if (null? ws) s (loop (cdr ws) (+ s (car ws)))))))
+    (if (<= total 0.0)
+      (let ((i (modulo (random-integer-0 (max 1 (length keys))) (max 1 (length keys)))))
+        (list-ref keys i))
+      (let ((r (* (random-float-simple) total)))
+        (let loop ((ks keys) (ws weights) (acc 0.0))
+          (cond ((null? ks) (car (reverse keys)))
+                ((<= r (+ acc (car ws))) (car ks))
+                (else (loop (cdr ks) (cdr ws) (+ acc (car ws))))))))))
+
+;; ── 泡泡 ─────────────────────────────────────────────────────
+
+(define (game:bubble-id round-id wave i)
+  (string-append "r" (number->string round-id)
+                 "-w" (number->string wave)
+                 "-b" (number->string i)))
+
+(define (game:make-bubble round-id wave i key stage keys)
+  (let* ((weak? (member key (profile:weak-keys)))
+         (speed (rules:speed-base stage (profile:profile)))
+         (base-fall (rules:fall-ms speed))
+         (fall (if weak? (/ base-fall (rules:weak-slow)) base-fall))
+         (size (if weak? (rules:weak-size) 1.0))
+         (focus (hash-ref (hash-ref (profile:profile) "settings" (hash)) "focus_keys" '())))
+    (hash "id" (game:bubble-id round-id wave i)
+          "expected" key
+          "sequence" (list key)
+          "shift" #f
+          "kind" (if (member key (game:allowed-specials stage)) "space" "letter")
+          "size" (util:round3 size)
+          "fall_ms" (inexact->exact (round fall))
+          "delay_ms" (+ 650 (random-integer-0 650))
+          "weak" (if weak? #t #f)
+          "focus" (if (member key focus) #t #f)
+          "finger" (curriculum:finger key)
+          "hand" (curriculum:hand key))))
+
+(define (game:generate-wave round-id wave stage keys)
+  (let* ((n (game:wave-size stage))
+         (weights (game:key-weights keys stage))
+         (bubbles (list)))
+    (let loop ((i 0) (acc (list)))
+      (if (>= i n)
+        (reverse acc)
+        (let* ((key (game:weighted-pick keys weights))
+               (b (game:make-bubble round-id wave i key stage keys)))
+          (loop (+ i 1) (cons b acc)))))))
+
+(define (game:plan-message round-id wave bubbles has-more)
+  (let* ((s (game:session round-id))
+         (stage (if (hash? s) (hash-ref s "stage" 1) 1)))
+    (hash "type" "round_plan"
+          "round_id" round-id
+          "stage" stage
+          "wave" wave
+          "waves_total" WAVES-PER-ROUND
+          "has_more" has-more
+          "bubbles" bubbles
+          "rule" (hash "version" (rules:version)
+                       "speed" (util:round3 (rules:speed-base stage (profile:profile)))
+                       "weak_key_boost" (rules:param "spawn-policy" "weak-key-boost" 1.6)
+                       "weak_key_size" (rules:weak-size)
+                       "weak_key_slow" (rules:weak-slow)))))
+
+(define (game:start-round!)
+  (game:seed! (+ (util:mono-ms) (* (util:now-ms) 13)))
+  (let* ((stage (hash-ref (profile:profile) "stage" 1))
+         (keys (profile:keys))
+         (round-id (store:round-start! stage (rules:version)))
+         (waves (game:generate-wave round-id 1 stage keys))
+         (mastery0 (hash)))
+    (for-each (lambda (k)
+                (hash-set! mastery0 k
+                  (hash-ref (hash-ref (profile:stats) k (profile:empty-stat))
+                            "mastery" 0.0)))
+              (curriculum:all-keys))
+    (game:put-session! round-id
+      (hash "round_id" round-id "stage" stage "wave" 1
+            "hits" 0 "misses" 0 "combo" 0 "best_combo" 0
+            "stars" 0 "shield" #f "boss_woken" #f "boss_hits" 0
+            "bubbles" waves "mastery0" mastery0
+            "started_at_ms" (util:now-ms)))
+    (game:plan-message round-id 1 waves #t)))
+
+(define (game:next-wave! round-id)
+  (let ((s (game:session round-id)))
+    (if (not (hash? s))
+      #f
+      (let* ((next (+ (hash-ref s "wave" 1) 1))
+             (stage (hash-ref s "stage" 1))
+             (keys (profile:keys))
+             (bubbles (game:generate-wave round-id next stage keys))
+             (has-more (< next WAVES-PER-ROUND)))
+        (hash-set! s "wave" next)
+        (hash-set! s "bubbles" bubbles)
+        (hash-set! s "shield" #f)
+        (game:plan-message round-id next bubbles has-more)))))
+
+;; ── 按键 ─────────────────────────────────────────────────────
+
+(define (game:bubble-by-id session bubble-id)
+  (let loop ((bs (hash-ref session "bubbles" '())))
+    (cond ((null? bs) #f)
+          ((string=? (hash-ref (car bs) "id" "") bubble-id) (car bs))
+          (else (loop (cdr bs))))))
+
+(define (game:expected-for-bubble bubble msg)
+  (let ((seq (hash-ref bubble "sequence" '())))
+    (if (and (pair? seq)
+             (let ((sent (curriculum:normalize-target (hash-ref msg "expected" ""))))
+               (and sent (member sent seq))))
+      (let ((sent (curriculum:normalize-target (hash-ref msg "expected" ""))))
+        (if (string=? sent (car seq))
+          (car seq)
+          sent))
+      (curriculum:normalize-target (hash-ref msg "expected" "")))))
+
+(define (game:handle-key! msg)
+  (let* ((round-id (hash-ref msg "round_id" #f))
+         (session (if round-id (game:session round-id) #f))
+         (expected (curriculum:normalize-target (hash-ref msg "expected" "")))
+         (pressed (curriculum:normalize-target (hash-ref msg "pressed" ""))))
+    (cond
+      ((not (hash? session))
+       (hash "type" "error" "error" "这一局还没开始哦"))
+      ((or (not expected) (not pressed))
+       (hash "type" "error" "error" "只练习单个字母、space 或 shift"))
+      ((not (member expected (profile:keys)))
+       (hash "type" "error" "error" "这个字母还没解锁"))
+      (else
+       (let* ((bubble (game:bubble-by-id session (hash-ref msg "bubble_id" "")))
+              (want-shift (if (hash? bubble)
+                            (hash-ref bubble "shift" #f)
+                            (hash-ref msg "shift" #f)))
+              (have-shift (if (hash-ref msg "shift" #f) #t #f))
+              (hit (and (string=? expected pressed)
+                        (if (string=? expected "space") #t
+                            (if (string=? expected "shift") have-shift
+                                (if want-shift have-shift (not have-shift))))))
+              (shown (hash-ref msg "shown_at_ms" 0))
+              (pressed-at (hash-ref msg "pressed_at_ms" (util:now-ms)))
+              (rt (max 0 (- pressed-at shown)))
+              (hit-n (+ (hash-ref session "hits" 0) (if hit 1 0)))
+              (miss-n (+ (hash-ref session "misses" 0) (if hit 0 1)))
+              (combo (if hit (+ (hash-ref session "combo" 0) 1) 0))
+              (consec (if hit 0 (+ (hash-ref session "consecutive" 0) 1))))
+         (hash-set! session "hits" hit-n)
+         (hash-set! session "misses" miss-n)
+         (hash-set! session "combo" combo)
+         (hash-set! session "best_combo" (max combo (hash-ref session "best_combo" 0)))
+         (hash-set! session "consecutive" consec)
+         (hash-set! session "stars" (+ (hash-ref session "stars" 0)
+                                       (if (and hit (= (modulo combo 5) 0)) 1 0)))
+         (if (>= consec 2)
+           (hash-set! session "shield" #t)
+           #f)
+         (let ((event (hash "round_id" round-id
+                            "bubble_id" (hash-ref msg "bubble_id" "")
+                            "expected" expected
+                            "pressed" pressed
+                            "shift" have-shift
+                            "shown_at_ms" shown
+                            "pressed_at_ms" pressed-at
+                            "hit" hit
+                            "rt_ms" rt)))
+           (store:add-key-event! event)
+           (profile:record-event! event))
+         (hash "type" "feedback"
+               "hit" hit
+               "expected" expected
+               "pressed" pressed
+               "finger" (curriculum:finger expected)
+               "hand" (curriculum:hand expected)
+               "finger_label" (if hit "" (curriculum:finger-label expected))
+               "hint" (if hit "" (string-append "用" (curriculum:finger-label expected)
+                                                "轻轻按 " (string-upcase expected) " 哦"))
+               "shield" (hash-ref session "shield" #f)
+               "combo" combo
+               "stars" (hash-ref session "stars" 0)
+               "weak" (if (member expected (profile:weak-keys)) #t #f)))))))
+
+;; ── 局末 ─────────────────────────────────────────────────────
+
+(define (game:practiced-letters session)
+  (let ((seen (hash)))
+    (for-each (lambda (b)
+                (let ((k (hash-ref b "expected" "")))
+                  (if (and (>= (string-length k) 1) (not (string=? k "space")))
+                    (hash-set! seen k #t)
+                    #f)))
+              (hash-ref session "bubbles" '()))
+    (let loop ((ks (curriculum:all-keys)) (acc (list)))
+      (if (null? ks) (reverse acc)
+          (if (hash-ref seen (car ks) #f)
+            (loop (cdr ks) (cons (car ks) acc))
+            (loop (cdr ks) acc))))))
+
+(define (game:improved-letters session)
+  (let ((stats (profile:stats))
+        (m0 (hash-ref session "mastery0" (hash))))
+    (let loop ((ks (curriculum:all-keys)) (acc (list)))
+      (if (null? ks) (reverse acc)
+          (let ((now (hash-ref (hash-ref stats (car ks) (profile:empty-stat)) "mastery" 0.0))
+                (before (hash-ref m0 (car ks) 0.0)))
+            (if (> now (+ before 0.02))
+              (loop (cdr ks) (cons (car ks) acc))
+              (loop (cdr ks) acc)))))))
+
+(define (game:end-round! round-id)
+  (let ((s (game:session round-id)))
+    (if (not (hash? s))
+      #f
+      (let* ((stage (hash-ref s "stage" 1))
+             (hits (hash-ref s "hits" 0))
+             (misses (hash-ref s "misses" 0))
+             (rate (if (= (+ hits misses) 0) 0.0 (/ (exact->inexact hits) (+ hits misses))))
+             (boss (hash-ref s "boss_woken" #f)))
+        (store:round-end! round-id hits misses boss (rules:version))
+        (let ((adv (profile:maybe-advance!)))
+          (hash "type" "summary"
+                "round_id" round-id
+                "stage" (hash-ref (profile:profile) "stage" stage)
+                "hits" hits
+                "misses" misses
+                "accuracy" (util:round3 rate)
+                "best_combo" (hash-ref s "best_combo" 0)
+                "boss_woken" boss
+                "practiced" (game:practiced-letters s)
+                "improved" (game:improved-letters s)
+                "stickers" (store:sticker-list)
+                "stage_unlock" (if (hash-ref adv "promoted" #f)
+                                 (hash "stage" (hash-ref adv "stage")
+                                       "batch" (hash-ref adv "batch")
+                                       "message" (hash-ref adv "reason" "解锁新阶段啦"))
+                                 #f)
+                "message" (if (> rate 0.0)
+                            "今天的小手很稳，宠物吃饱啦"
+                            "慢慢来，宠物在等你哦")))))))

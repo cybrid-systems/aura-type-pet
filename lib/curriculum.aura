@@ -1,0 +1,291 @@
+;; lib/curriculum.aura — 纯字母 5 阶段课程。
+;;
+;; 严格边界：练习目标只能是 26 个小写字母 a-z（阶段 4 起增加
+;; "space" 与 "shift" 两种特殊目标）。这里没有任何单词、拼音、数字或标点。
+
+(require "std/string" all:)
+(require "std/list" all:)
+
+(define curriculum:letters
+  (list "a" "b" "c" "d" "e" "f" "g" "h" "i" "j" "k" "l" "m"
+        "n" "o" "p" "q" "r" "s" "t" "u" "v" "w" "x" "y" "z"))
+
+(define curriculum:stage1-batches
+  (list (list "f" "j") (list "d" "k") (list "s" "l")))
+
+(define curriculum:stage2-keys
+  (list "a" "s" "d" "f" "g" "h" "j" "k" "l"))
+
+(define curriculum:stage3-batches
+  (list (list "e" "i" "r" "u")
+        (list "t" "y" "w" "o")
+        (list "q" "p")
+        (list "v" "m" "c")
+        (list "b" "n" "x" "z")))
+
+(define (curriculum:all-keys) curriculum:letters)
+
+;; 五阶段定义。speed 是相对的 0~1 难度值，最终下落时间由规则与阶段上下限决定。
+(define (curriculum:stage n)
+  (cond
+    ((= n 1)
+     (hash "number" 1
+           "name" "小手找家"
+           "tagline" "先和 F、J 的小凸点做朋友"
+           "keys" (list "f" "j" "d" "k" "s" "l")
+           "batches" curriculum:stage1-batches
+           "speed-min" 0.08
+           "speed-max" 0.34
+           "bubble" "单个字母，超慢、超大"
+           "goal" "每个键 ≥ 20 次且正确率 ≥ 80%"
+           "boss" #f))
+    ((= n 2)
+     (hash "number" 2
+           "name" "中排大冒险"
+           "tagline" "中排九个字母，左手蓝、右手粉"
+           "keys" curriculum:stage2-keys
+           "batches" (list curriculum:stage2-keys)
+           "speed-min" 0.22
+           "speed-max" 0.52
+           "bubble" "单个字母"
+           "goal" "中排每键 ≥ 15 次且正确率 ≥ 80%"
+           "boss" #f))
+    ((= n 3)
+     (hash "number" 3
+           "name" "上下山寻宝"
+           "tagline" "上山找上排，下山找下排"
+           "keys" curriculum:letters
+           "batches" curriculum:stage3-batches
+           "speed-min" 0.32
+           "speed-max" 0.68
+           "bubble" "单个字母，偶尔双字母"
+           "goal" "已解锁键正确率 ≥ 78%，26 键全部见过"
+           "boss" #f))
+    ((= n 4)
+     (hash "number" 4
+           "name" "超级连招"
+           "tagline" "双字母连招、Shift 金色大写和空格大招"
+           "keys" curriculum:letters
+           "batches" (list curriculum:letters)
+           "speed-min" 0.42
+           "speed-max" 0.82
+           "bubble" "双字母小连招、空格大招、Shift+字母金色大写星星"
+           "goal" "完成 3 次 Boss 挑战，Shift 大写正确率 ≥ 75%"
+           "boss" #t))
+    ((= n 5)
+     (hash "number" 5
+           "name" "每日自进化冒险"
+           "tagline" "今天的关卡按你的强弱键长出来"
+           "keys" curriculum:letters
+           "batches" (list curriculum:letters)
+           "speed-min" 0.45
+           "speed-max" 0.88
+           "bubble" "按孩子强弱键动态生成"
+           "goal" "没有终点，每天生成专属关卡与贴纸挑战"
+           "boss" #t))
+    (else (curriculum:stage 1))))
+
+(define (curriculum:max-stage) 5)
+
+(define (curriculum:trim-list xs n)
+  (if (<= n 0) '() (let ((r (take xs n))) (if (pair? r) r xs))))
+
+(define (curriculum:batches-until batches n)
+  (let loop ((bs batches) (i 1) (acc (list)))
+    (if (or (null? bs) (> i n))
+      (reverse acc)
+      (loop (cdr bs) (+ i 1) (cons (car bs) acc)))))
+
+(define (curriculum:stage-keys stage batch)
+  (cond
+    ((= stage 1)
+     (apply append (curriculum:batches-until curriculum:stage1-batches batch)))
+    ((= stage 2) curriculum:stage2-keys)
+    ((= stage 3)
+     (append curriculum:stage2-keys
+             (apply append (curriculum:batches-until curriculum:stage3-batches batch))))
+    (else curriculum:letters)))
+
+;; profile 至少要有 "stage" 与 "batch"（本阶段已解锁批次数量，从 1 开始）。
+(define (curriculum:keys profile)
+  (let ((stage (hash-ref profile "stage" 1))
+        (batch (hash-ref profile "batch" 1)))
+    (curriculum:stage-keys stage batch)))
+
+(define (curriculum:validate-target s)
+  (and (string? s)
+       (or (string=? s "space")
+           (string=? s "shift")
+           (and (= (string-length s) 1)
+                (let ((c (string-ref s 0)))
+                  (and (>= c 97) (<= c 122)))))))
+
+;; 浏览器可能把大写字母发上来：统一转成小写，再走严格校验。
+(define (curriculum:normalize-target s)
+  (if (not (string? s))
+    #f
+    (let ((low (string-downcase s)))
+      (if (curriculum:validate-target low) low #f))))
+
+;; 8 指分工 + 拇指空格（供软键盘、反馈与家长热力图共用）。
+(define (curriculum:finger key)
+  (cond
+    ((string=? key "space") "thumb")
+    ((string=? key "shift") "pinky")
+    ((member key (list "q" "a" "z")) "left-pinky")
+    ((member key (list "w" "s" "x")) "left-ring")
+    ((member key (list "e" "d" "c")) "left-middle")
+    ((member key (list "r" "f" "v" "t" "g" "b")) "left-index")
+    ((member key (list "y" "h" "n" "u" "j" "m")) "right-index")
+    ((member key (list "i" "k")) "right-middle")
+    ((member key (list "o" "l")) "right-ring")
+    ((member key (list "p")) "right-pinky")
+    (else "unknown")))
+
+(define (curriculum:hand key)
+  (let ((f (curriculum:finger key)))
+    (cond
+      ((string-prefix? f "left") "left")
+      ((string-prefix? f "right") "right")
+      ((string=? f "thumb") "both")
+      (else "unknown"))))
+
+(define (curriculum:finger-label key)
+  (let ((f (curriculum:finger key)))
+    (cond
+      ((string=? f "left-pinky") "左手小指")
+      ((string=? f "left-ring") "左手无名指")
+      ((string=? f "left-middle") "左手中指")
+      ((string=? f "left-index") "左手食指")
+      ((string=? f "right-index") "右手食指")
+      ((string=? f "right-middle") "右手中指")
+      ((string=? f "right-ring") "右手无名指")
+      ((string=? f "right-pinky") "右手小指")
+      ((string=? f "thumb") "大拇指")
+      (else "小手"))))
+
+;; stats: key -> hash with attempts/hits/accuracy/rt_ms/mastery
+(define (curriculum:stat stats key field default)
+  (let ((row (hash-ref stats key #f)))
+    (if (hash? row) (hash-ref row field default) default)))
+
+(define (curriculum:keys-ready? stats keys min-attempts min-accuracy)
+  (let loop ((ks keys))
+    (if (null? ks) #t
+        (let ((row (hash-ref stats (car ks) #f)))
+          (if (or (not (hash? row))
+                  (< (hash-ref row "attempts" 0) min-attempts)
+                  (< (hash-ref row "accuracy" 0.0) min-accuracy))
+            #f
+            (loop (cdr ks)))))))
+
+(define (curriculum:average-accuracy stats keys)
+  (let loop ((ks keys) (n 0) (sum 0.0))
+    (if (null? ks)
+      (if (= n 0) 0.0 (/ sum n))
+      (let ((row (hash-ref stats (car ks) #f)))
+        (loop (cdr ks) (+ n 1)
+              (+ sum (if (hash? row) (hash-ref row "accuracy" 0.0) 0.0)))))))
+
+(define (curriculum:seen-all? stats)
+  (let loop ((ks curriculum:letters))
+    (if (null? ks) #t
+        (let ((row (hash-ref stats (car ks) #f)))
+          (if (and (hash? row) (> (hash-ref row "attempts" 0) 0))
+            (loop (cdr ks))
+            #f)))))
+
+(define (curriculum:shift-ready? stats)
+  (let ((row (hash-ref stats "shift" #f)))
+    (and (hash? row)
+         (>= (hash-ref row "attempts" 0) 10)
+         (>= (hash-ref row "accuracy" 0.0) 0.75))))
+
+;; 返回 #{stage,batch,promoted,changed,reason}；不改全局状态。
+(define (curriculum:evaluate profile stats boss-wins)
+  (let loop ((stage (hash-ref profile "stage" 1))
+             (batch (hash-ref profile "batch" 1))
+             (promoted #f)
+             (reason "")
+             (guard 0))
+    (if (>= guard 8)
+      (hash "stage" stage "batch" batch "promoted" promoted
+            "changed" (or promoted (not (= batch (hash-ref profile "batch" 1))))
+            "reason" reason)
+      (cond
+        ((= stage 1)
+         (let ((current (curriculum:stage-keys 1 batch)))
+           (cond
+             ((and (< batch 3)
+                   (curriculum:keys-ready? stats current 12 0.80))
+              (loop 1 (+ batch 1) #f "小手找到更多字母啦" (+ guard 1)))
+             ((and (= batch 3)
+                   (curriculum:keys-ready? stats
+                     (list "f" "j" "d" "k" "s" "l") 20 0.80))
+              (loop 2 1 #t "小手找家完成，进入中排大冒险" (+ guard 1)))
+             (else
+              (hash "stage" stage "batch" batch "promoted" promoted
+                    "changed" (or promoted (not (= batch (hash-ref profile "batch" 1))))
+                    "reason" reason)))))
+        ((= stage 2)
+         (if (curriculum:keys-ready? stats curriculum:stage2-keys 15 0.80)
+           (loop 3 1 #t "中排大冒险完成，出发去上下山寻宝" (+ guard 1))
+           (hash "stage" stage "batch" batch "promoted" promoted
+                 "changed" (or promoted (not (= batch (hash-ref profile "batch" 1))))
+                 "reason" reason)))
+        ((= stage 3)
+         (let ((batches curriculum:stage3-batches)
+               (current (curriculum:stage-keys 3 batch)))
+           (cond
+             ((and (< batch (length batches))
+                   (curriculum:keys-ready? stats current 10 0.78))
+              (loop 3 (+ batch 1) #f "又找到一批新字母" (+ guard 1)))
+             ((and (= batch (length batches))
+                   (curriculum:seen-all? stats)
+                   (>= (curriculum:average-accuracy stats curriculum:letters) 0.78))
+              (loop 4 1 #t "26 个字母都见过啦，解锁超级连招" (+ guard 1)))
+             (else
+              (hash "stage" stage "batch" batch "promoted" promoted
+                    "changed" (or promoted (not (= batch (hash-ref profile "batch" 1))))
+                    "reason" reason)))))
+        ((= stage 4)
+         (if (and (>= boss-wins 3) (curriculum:shift-ready? stats))
+           (loop 5 1 #t "连续叫醒 Boss 三次，打开每日自进化冒险" (+ guard 1))
+           (hash "stage" stage "batch" batch "promoted" promoted
+                 "changed" (or promoted (not (= batch (hash-ref profile "batch" 1))))
+                 "reason" reason)))
+        (else
+         (hash "stage" stage "batch" batch "promoted" promoted
+               "changed" (or promoted (not (= batch (hash-ref profile "batch" 1))))
+               "reason" reason))))))
+
+(define (curriculum:check-unlock profile stats)
+  (curriculum:evaluate profile stats (hash-ref profile "boss-wins" 0)))
+
+;; 给前端阶段地图用的视图。
+(define (curriculum:stage-view profile)
+  (let ((cur (hash-ref profile "stage" 1))
+        (batch (hash-ref profile "batch" 1)))
+    (let loop ((n 1) (acc (list)))
+      (if (> n (curriculum:max-stage))
+        (reverse acc)
+        (let ((st (curriculum:stage n)))
+          (loop (+ n 1)
+                (cons (hash "number" n
+                            "name" (hash-ref st "name")
+                            "tagline" (hash-ref st "tagline")
+                            "bubble" (hash-ref st "bubble")
+                            "goal" (hash-ref st "goal")
+                            "boss" (hash-ref st "boss")
+                            "speed-min" (hash-ref st "speed-min")
+                            "speed-max" (hash-ref st "speed-max")
+                            "state" (cond ((< n cur) "done")
+                                          ((= n cur) "current")
+                                          (else "locked"))
+                            "current-batch" (if (= n cur) batch 0)
+                            "batch-count" (length (hash-ref st "batches"))
+                            "keys" (if (< n cur)
+                                     (curriculum:stage-keys n
+                                       (length (hash-ref st "batches")))
+                                     (if (= n cur) (curriculum:keys profile) '())))
+                      acc)))))))

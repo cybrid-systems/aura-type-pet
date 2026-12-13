@@ -1,0 +1,90 @@
+;; lib/ws_api.aura — /ws 消息分发（设计文档 2.1）。
+;;
+;; 客户端 → 服务端：hello / round_start / key_event / wave_end / round_end / ping
+;; 服务端 → 客户端：hello_ok / round_plan / feedback / summary / stage_unlock /
+;;                   rule_update（#2 起）/ error
+
+(require "std/string" all:)
+(require "std/list" all:)
+(require "std/websocket" all:)
+(require "lib/util")
+(require "lib/store")
+(require "lib/profile")
+(require "lib/curriculum")
+(require "lib/rules")
+(require "lib/game")
+
+(define (ws:send-json! conn value)
+  (ws:send! conn (json-encode value))
+  value)
+
+(define (ws:error! conn msg)
+  (ws:send-json! conn (hash "type" "error" "error" msg)))
+
+(define (ws:hello conn msg)
+  (let ((pet (hash-ref msg "pet" #f)))
+    (if (and (string? pet) (profile:pet-set! pet)) #f #f)
+    (let ((p (profile:profile)))
+      (ws:send-json! conn
+        (hash "type" "hello_ok"
+              "profile" (hash "id" (hash-ref p "id" 1)
+                              "pet" (hash-ref p "pet" "dino")
+                              "stage" (hash-ref p "stage" 1)
+                              "batch" (hash-ref p "batch" 1)
+                              "settings" (hash-ref p "settings" (hash)))
+              "keys" (profile:keys)
+              "stages" (curriculum:stage-view p)
+              "stickers" (store:sticker-list)
+              "rule_version" (rules:version))))))
+
+(define (ws:dispatch conn text)
+  (let ((msg (try (json-parse text) (catch (e) #f))))
+    (if (not (hash? msg))
+      (ws:error! conn "消息需要是 JSON 对象")
+      (let ((type (hash-ref msg "type" "")))
+        (cond
+          ((string=? type "hello") (ws:hello conn msg))
+          ((string=? type "round_start")
+           (if (pair? (profile:keys))
+             (ws:send-json! conn (game:start-round!))
+             (ws:error! conn "还没有解锁任何字母")))
+          ((string=? type "key_event")
+           (let ((fb (game:handle-key! msg)))
+             (if (hash? fb) (ws:send-json! conn fb) #f)))
+          ((string=? type "wave_end")
+           (let* ((rid (hash-ref msg "round_id" #f))
+                  (next (if rid (game:next-wave! rid) #f)))
+             (if (hash? next)
+               (ws:send-json! conn next)
+               (ws:send-json! conn (hash "type" "wave_done" "has_more" #f)))))
+          ((string=? type "round_end")
+           (let* ((rid (hash-ref msg "round_id" #f))
+                  (sum (if rid (game:end-round! rid) #f)))
+             (if (hash? sum)
+               (begin
+                 (ws:send-json! conn sum)
+                 (let ((unlock (hash-ref sum "stage_unlock" #f)))
+                   (if (hash? unlock)
+                     (ws:send-json! conn (hash "type" "stage_unlock"
+                                              "stage" (hash-ref unlock "stage")
+                                              "batch" (hash-ref unlock "batch")
+                                              "message" (hash-ref unlock "message")))
+                     #f)))
+               (ws:error! conn "找不到这一局"))))
+          ((string=? type "ping")
+           (ws:send-json! conn (hash "type" "pong" "ts_ms" (util:now-ms))))
+          (else (ws:error! conn (string-append "不认识的消息类型: " type))))))))
+
+(define (ws:make-server)
+  (let ((s (ws:make (hash "path" "/ws" "listen" #f
+                           "max-frame" 65536 "max-message" 262144))))
+    (ws:on-open! s (lambda (conn req)
+                     (ws:send-json! conn (hash "type" "ready"
+                                              "server" "aura-type-pet"))))
+    (ws:on-message! s (lambda (conn text) (try (ws:dispatch conn text) (catch (e) (ws:error! conn (format "~a" e))))))
+    (ws:on-close! s (lambda (conn code reason) #t))
+    (ws:start! s)
+    s))
+
+(define (ws:broadcast-json! s value)
+  (ws:broadcast! s (json-encode value)))

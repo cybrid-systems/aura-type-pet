@@ -1,0 +1,93 @@
+;; lib/util.aura — 小工具：环境变量、时间、数值、JSON 响应。
+;; 约定：所有面向浏览器的 JSON 字段用短横线（与 docs/design.md 2.1 一致）。
+
+(require "std/string" all:)
+(require "std/list" all:)
+(require "std/time" all:)
+
+(define (util:getenv name default)
+  (let ((v (try (getenv name) (catch (e) #f))))
+    (if (and (string? v) (> (string-length v) 0)) v default)))
+
+(define (util:env-int name default)
+  (let ((v (util:getenv name "")))
+    (if (string=? v "")
+      default
+      (let ((n (try (string->number v) (catch (e) #f))))
+        (if (integer? n) n default)))))
+
+(define (util:env-float name default)
+  (let ((v (util:getenv name "")))
+    (if (string=? v "")
+      default
+      (let ((n (try (string->number v) (catch (e) #f))))
+        (if (number? n) (exact->inexact n) default)))))
+
+(define (util:clamp x lo hi)
+  (if (< x lo) lo (if (> x hi) hi x)))
+
+(define (util:now-ms)
+  (* (current-second) 1000))
+
+(define (util:mono-ms) (monotonic-ms))
+
+;; JSON 响应：handler 返回这个 hash 时由 std/webhook 写成 HTTP 响应。
+(define (util:json-response status value)
+  (hash "status" status
+        "headers" (hash "Content-Type" "application/json; charset=utf-8"
+                        "Cache-Control" "no-store")
+        "body" (json-encode value)))
+
+(define (util:json-ok value) (util:json-response 200 value))
+(define (util:json-error msg . rest)
+  (let ((status (if (pair? rest) (car rest) 400)))
+    (util:json-response status (hash "ok" #f "error" msg))))
+
+(define (util:json-error-status msg status)
+  (util:json-response status (hash "ok" #f "error" msg)))
+
+;; 请求体 -> JSON 值；解析失败返回 #f。
+(define (util:parse-body req)
+  (let ((body (hash-ref req "body" "")))
+    (if (not (string? body))
+      #f
+      (let ((v (try (json-parse body) (catch (e) #f))))
+        (if (hash? v) v #f)))))
+
+(define (util:assoc-ref h k default)
+  (if (hash? h) (hash-ref h k default) default))
+
+(define (util:round3 x) (/ (round (* (exact->inexact x) 1000.0)) 1000.0))
+
+(define (util:int-string n) (number->string (inexact->exact (truncate n))))
+
+;; 只保留 ASCII 小写字母/空格/连字符作为文件名，拒绝路径穿越。
+(define (util:safe-static-name? name)
+  (and (string? name)
+       (> (string-length name) 0)
+       (<= (string-length name) 120)
+       (let loop ((i 0))
+         (if (>= i (string-length name)) #t
+             (let ((c (string-ref name i)))
+               (if (or (and (>= c 97) (<= c 122))
+                       (and (>= c 65) (<= c 90))
+                       (and (>= c 48) (<= c 57))
+                       (= c 46) (= c 45) (= c 95))
+                 (loop (+ i 1))
+                 #f))))))
+
+(define (util:content-type name)
+  (cond
+    ((string-suffix? name ".html") "text/html; charset=utf-8")
+    ((string-suffix? name ".css") "text/css; charset=utf-8")
+    ((string-suffix? name ".js") "application/javascript; charset=utf-8")
+    ((string-suffix? name ".json") "application/json; charset=utf-8")
+    ((string-suffix? name ".svg") "image/svg+xml")
+    ((string-suffix? name ".png") "image/png")
+    ((string-suffix? name ".ico") "image/x-icon")
+    (else "application/octet-stream")))
+
+(define (util:lower s) (string-downcase s))
+
+(define (util:char-lower? c)
+  (and (>= c 97) (<= c 122)))

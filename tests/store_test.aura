@@ -1,0 +1,79 @@
+;; 存档单元测试：SQLite 建表、重启保留、统计/混淆/贴纸/规则/日志与 JSON 兜底。
+(require "tests/harness")
+(require "std/fs" all:)
+(require "std/io" all:)
+(require "lib/store")
+
+(define DB-PATH "tmp/store_test.sqlite")
+(define JSON-PATH "tmp/store_test.json")
+(for-each (lambda (p) (try (file-delete p) (catch (e) #f)))
+          (list DB-PATH (string-append DB-PATH "-wal")
+                (string-append DB-PATH "-shm") JSON-PATH))
+
+(t-group "sqlite-schema")
+(t-check "mode" (store:init! DB-PATH) "sqlite")
+(let ((p (store:profile)))
+  (t-check "pet" (hash-ref p "pet") "dino")
+  (t-check "stage" (hash-ref p "stage") 1)
+  (t-check "batch" (hash-ref p "batch") 1))
+
+(t-group "persist-after-reopen")
+(let ((p (store:profile)))
+  (hash-set! p "pet" "otter")
+  (hash-set! p "stage" 2)
+  (hash-set! p "batch" 1)
+  (store:profile-save! p))
+(store:close)
+(t-check "reopen" (store:init! DB-PATH) "sqlite")
+(let ((p (store:profile)))
+  (t-check "pet-kept" (hash-ref p "pet") "otter")
+  (t-check "stage-kept" (hash-ref p "stage") 2))
+
+(t-group "events-stats-confusions")
+(let ((rid (store:round-start! 2 7)))
+  (store:add-key-event!
+    (hash "round_id" rid "bubble_id" "b1" "expected" "g" "pressed" "h"
+          "shift" #f "shown_at_ms" 0 "pressed_at_ms" 900 "hit" #f))
+  (store:save-key-stats! "g" (hash "attempts" 4 "hits" 2 "accuracy" 0.5
+                                   "rt_ms" 950.0 "mastery" 0.55
+                                   "shift_attempts" 0 "shift_hits" 0))
+  (store:bump-confusion! "g" "h")
+  (store:bump-confusion! "h" "g")
+  (let ((stats (store:key-stats))
+        (conf (store:confusions)))
+    (t-check "attempts" (hash-ref (hash-ref stats "g") "attempts") 4)
+    (t-check "confusion-rows" (length conf) 2)
+    (t-check "recent-events" (length (store:recent-events 10)) 1))
+  (store:round-end! rid 3 1 #f 7)
+  (t-check "rounds-summary" (hash-ref (store:rounds-summary) "rounds") 1))
+
+(t-group "stickers-rules-log")
+(t-check "sticker-new" (store:add-sticker! "party-hat") #t)
+(t-check "sticker-dup" (store:add-sticker! "party-hat") #f)
+(t-check "sticker-list" (store:sticker-list) (list "party-hat"))
+(store:rule-add! 1 "(rules)" #f "KEEP")
+(store:rule-add! 2 "(rules (speed (base 0.4)))" 1 "KEEP")
+(t-check "latest-rule" (hash-ref (store:rule-latest) "version") 2)
+(t-check "previous-rule" (hash-ref (store:rule-previous 2) "version") 1)
+(store:log-add! (hash "decision" "KEEP" "reason" "test"
+                      "plain_text" "测试一下" "old_version" 1 "new_version" 2))
+(let ((log (store:log-list 5)))
+  (t-check "log-count" (length log) 1)
+  (t-check "log-text" (hash-ref (car log) "plain_text") "测试一下"))
+
+(t-group "json-fallback")
+(try (file-delete JSON-PATH) (catch (e) #f))
+(t-check "json-mode" (store:init-json! JSON-PATH "test") "json")
+(let ((p (store:profile)))
+  (hash-set! p "pet" "owl")
+  (store:profile-save! p))
+(let ((rid (store:round-start! 1 1)))
+  (store:add-key-event!
+    (hash "round_id" rid "bubble_id" "b1" "expected" "f" "pressed" "f"
+          "shift" #f "shown_at_ms" 0 "pressed_at_ms" 400 "hit" #t)))
+(t-check "json-events" (length (store:recent-events 5)) 1)
+(let ((state (json-parse (file-read JSON-PATH))))
+  (t-check "json-parse" (hash? state) #t)
+  (t-check "json-rounds" (length (hash-ref state "rounds")) 1))
+
+(t-done "store_test.aura")

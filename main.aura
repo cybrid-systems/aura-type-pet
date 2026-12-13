@@ -1,0 +1,60 @@
+;; main.aura — 《泡泡宠物打字大冒险》单进程入口。
+;;
+;; 同一个 Aura 进程：HTTP 静态资源 + JSON 接口 + WebSocket（共用一个端口），
+;; 成长存档优先写 SQLite，失败时降级为 JSON 原子存档。
+;;
+;; 环境变量：
+;;   TYPE_PET_HOST  监听地址（默认 127.0.0.1）
+;;   TYPE_PET_PORT  监听端口（默认 18180；0 表示系统分配）
+;;   TYPE_PET_DB    存档路径（默认 data/type-pet.sqlite）
+;;   TYPE_PET_DB_ENGINE=json 强制使用 JSON 兜底存档（测试用）
+
+(require "std/string" all:)
+(require "std/fs" all:)
+(require "std/webhook" all:)
+(require "std/websocket" all:)
+(require "lib/util")
+(require "lib/store")
+(require "lib/profile")
+(require "lib/rules")
+(require "lib/game")
+(require "lib/http_api")
+(require "lib/ws_api")
+
+(define HOST (util:getenv "TYPE_PET_HOST" "127.0.0.1"))
+(define PORT (util:env-int "TYPE_PET_PORT" 18180))
+(define DB-PATH (util:getenv "TYPE_PET_DB" "data/type-pet.sqlite"))
+
+(define (ensure-dir path)
+  (let ((dir (path-dirname path)))
+    (if (and (not (string=? dir ".")) (not (string=? dir "/")))
+      (make-directory dir)
+      #f)))
+
+(ensure-dir DB-PATH)
+(store:init! DB-PATH)
+(profile:init!)
+
+(define HTTP (http:make HOST PORT))
+(define WS (ws:make-server))
+
+;; 一个端口同时服务普通 HTTP 与 /ws 升级。
+(webhook:on-upgrade! HTTP
+  (lambda (req sock)
+    (if (string=? (hash-ref req "path" "") "/ws")
+      (begin
+        (ws:adopt! WS sock req (hash-ref req "unread" ""))
+        'taken)
+      #f)))
+
+(http:start! HTTP)
+
+(define BOUND (webhook:port HTTP))
+(display (string-append "泡泡宠物打字大冒险已启动: http://" HOST ":" (number->string BOUND) "/\n"))
+(display (string-append "存档模式: " (store:mode) " (" (store:path) ")\n"))
+(display "按 Ctrl+C 结束。\n")
+
+;; webhook / websocket 各自在 fiber 里跑；主 fiber 保持进程存活。
+(let loop ()
+  (fiber:sleep 3600000)
+  (loop))

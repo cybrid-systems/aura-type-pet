@@ -1,0 +1,81 @@
+;; lib/rules.aura — S-expr 活规则的默认值与只读访问。
+;;
+;; #1 先用固定默认规则；#2 会在这里加入解析、白名单校验与 mutate:rebind。
+;; 其它模块只通过 rules:current / rules:slot 读取，不直接依赖文本。
+
+(require "std/string" all:)
+(require "lib/util")
+(require "lib/curriculum")
+
+(define rules:default-sexpr
+  (string-append
+    "(rules\n"
+    "  (spawn-policy (weak-key-boost 1.6) (confusion-pair-boost 1.4) (new-key-share 0.25) (review-share 0.20))\n"
+    "  (speed (base 0.35) (weak-key-slow 0.80) (step-up 0.05) (step-down 0.10))\n"
+    "  (bubble (weak-key-size 1.35) (double-letter-share 0.0))\n"
+    "  (hint (finger-highlight #t) (after-misses 1))\n"
+    "  (shield (after-consecutive-misses 2))\n"
+    "  (boss (wake-hits 4) (time-limit-s 25))\n"
+    "  (flow (target-low 0.75) (target-high 0.85)))"))
+
+(define (rules:defaults)
+  (hash "spawn-policy" (hash "weak-key-boost" 1.6
+                             "confusion-pair-boost" 1.4
+                             "new-key-share" 0.25
+                             "review-share" 0.20)
+        "speed" (hash "base" 0.35 "weak-key-slow" 0.80
+                      "step-up" 0.05 "step-down" 0.10)
+        "bubble" (hash "weak-key-size" 1.35 "double-letter-share" 0.0)
+        "hint" (hash "finger-highlight" #t "after-misses" 1)
+        "shield" (hash "after-consecutive-misses" 2)
+        "boss" (hash "wake-hits" 4 "time-limit-s" 25)
+        "flow" (hash "target-low" 0.75 "target-high" 0.85)))
+
+(define RULES-STATE
+  (hash "rules" (rules:defaults) "sexpr" rules:default-sexpr
+        "version" 0 "decision" "KEEP" "parent" #f))
+
+(define (rules:state) RULES-STATE)
+(define (rules:current) (hash-ref RULES-STATE "rules"))
+(define (rules:sexpr) (hash-ref RULES-STATE "sexpr"))
+(define (rules:version) (hash-ref RULES-STATE "version" 0))
+(define (rules:slot name)
+  (hash-ref (rules:current) name (hash)))
+(define (rules:param slot name default)
+  (hash-ref (rules:slot slot) name default))
+
+(define (rules:set-state! rules sexpr version decision parent)
+  (set! RULES-STATE
+    (hash "rules" rules "sexpr" sexpr "version" version
+          "decision" decision "parent" parent))
+  RULES-STATE)
+
+(define (rules:set-static! rules sexpr)
+  (rules:set-state! rules sexpr (rules:version)
+                    (hash-ref RULES-STATE "decision" "KEEP") #f))
+
+;; 家长设置的最高速度与阶段上下限共同夹住 base。
+(define (rules:speed-base stage profile)
+  (let* ((st (curriculum:stage stage))
+         (max-by-parent (let ((s (hash-ref profile "settings" (hash))))
+                          (hash-ref s "max_speed" 1.0)))
+         (lo (hash-ref st "speed-min" 0.1))
+         (hi (min (hash-ref st "speed-max" 1.0) max-by-parent 1.0))
+         (base (rules:param "speed" "base" 0.35)))
+    (util:clamp base lo hi)))
+
+;; 相对速度 0~1 → 下落毫秒。越大越快、时间越短。
+(define (rules:fall-ms speed)
+  (- 9000.0 (* 6500.0 (util:clamp speed 0.0 1.0))))
+
+(define (rules:weak-slow)
+  (util:clamp (rules:param "speed" "weak-key-slow" 0.8) 0.6 1.0))
+
+(define (rules:weak-size)
+  (util:clamp (rules:param "bubble" "weak-key-size" 1.35) 1.0 1.6))
+
+(define (rules:boss-wake-hits)
+  (inexact->exact (util:clamp (rules:param "boss" "wake-hits" 4) 3 6)))
+
+(define (rules:boss-time-limit-s)
+  (inexact->exact (util:clamp (rules:param "boss" "time-limit-s" 25) 15 40)))

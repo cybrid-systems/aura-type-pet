@@ -1,0 +1,41 @@
+;; tests/harness.aura — 无宏的测试小工具（不需要 MacroSelfEvo 权限）。
+;; 用法：
+;;   (require "tests/harness")
+;;   (t-check "名字" got want)
+;;   (t-done "文件名")
+;; t-done 在有任何失败时以非零状态退出。
+
+(require "std/string" all:)
+(require "std/list" all:)
+
+(define t-passed 0)
+(define t-failed 0)
+(define t-current "")
+
+(define (t-group name)
+  (set! t-current name)
+  (display (string-append "== " name "\n")))
+
+(define (t-check name got want)
+  (if (equal? got want)
+    (begin
+      (set! t-passed (+ t-passed 1))
+      (display (string-append "PASS " t-current "/" name "\n")))
+    (begin
+      (set! t-failed (+ t-failed 1))
+      (display (string-append "FAIL " t-current "/" name
+                              " | got=" (t-show got) " want=" (t-show want) "\n")))))
+
+(define (t-true name v) (t-check name (if v #t #f) #t))
+(define (t-false name v) (t-check name (if v #t #f) #f))
+
+(define (t-show v)
+  (let ((s (format "~a" v)))
+    (if (> (string-length s) 300) (string-append (substring s 0 300) "…") s)))
+
+(define (t-done file)
+  (display (string-append "SUMMARY " file ": " (number->string t-passed) " passed, "
+                          (number->string t-failed) " failed\n"))
+  (if (> t-failed 0)
+    (error (string-append file " 有 " (number->string t-failed) " 项测试失败"))
+    (display (string-append "OK " file "\n"))))

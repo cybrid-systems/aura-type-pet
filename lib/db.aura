@@ -1,0 +1,194 @@
+;; lib/db.aura — 通过 std/ffi 调用系统 libsqlite3。
+;;
+;; 设计原因：Aura 标准库没有 SQLite 模块；成长存档必须落本地文件。
+;; FFI 不可用（没装 libsqlite3 / 没给 ffi 能力）时，db:open 返回
+;; mode "json"，由 lib/store.aura 原子写入 JSON 存档兜底，进程不会因此起不来。
+
+(require "std/ffi" all:)
+(require "std/string" all:)
+(require "lib/util")
+
+(define DB-STATE #f)
+(define DB-API #f)
+
+(define (db:state) DB-STATE)
+(define (db:mode) (if (hash? DB-STATE) (hash-ref DB-STATE "mode" "none") "none"))
+(define (db:conn) (if (hash? DB-STATE) (hash-ref DB-STATE "conn" #f) #f))
+
+;; 指针读写的 8 字节窗口（sqlite3_open / prepare 的输出参数）。
+(define (db:read-ptr cell)
+  (c-view-ref (c-view cell 0 1 'u64) 0))
+
+(define (db:load-api lib)
+  (let ((api (hash
+      "open" (c-func lib "sqlite3_open" "(String Opaque) -> Int")
+      "close" (c-func lib "sqlite3_close" "(Opaque) -> Int")
+      "errmsg" (c-func lib "sqlite3_errmsg" "(Opaque) -> String")
+      "busy" (c-func lib "sqlite3_busy_timeout" "(Opaque Int) -> Int")
+      "exec" (c-func lib "sqlite3_exec" "(Opaque String Opaque Opaque Opaque) -> Int")
+      "prepare" (c-func lib "sqlite3_prepare_v2" "(Opaque String Int Opaque Opaque) -> Int")
+      "finalize" (c-func lib "sqlite3_finalize" "(Opaque) -> Int")
+      "step" (c-func lib "sqlite3_step" "(Opaque) -> Int")
+      "bind-text" (c-func lib "sqlite3_bind_text" "(Opaque Int String Int Opaque) -> Int")
+      "bind-int" (c-func lib "sqlite3_bind_int64" "(Opaque Int Int) -> Int")
+      "bind-double" (c-func lib "sqlite3_bind_double" "(Opaque Int Float) -> Int")
+      "bind-null" (c-func lib "sqlite3_bind_null" "(Opaque Int) -> Int")
+      "column-count" (c-func lib "sqlite3_column_count" "(Opaque) -> Int")
+      "column-name" (c-func lib "sqlite3_column_name" "(Opaque Int) -> String")
+      "column-type" (c-func lib "sqlite3_column_type" "(Opaque Int) -> Int")
+      "column-text" (c-func lib "sqlite3_column_text" "(Opaque Int) -> String")
+      "column-int" (c-func lib "sqlite3_column_int64" "(Opaque Int) -> Int")
+      "column-double" (c-func lib "sqlite3_column_double" "(Opaque Int) -> Float")
+      "last-rowid" (c-func lib "sqlite3_last_insert_rowid" "(Opaque) -> Int"))))
+    (let loop ((keys (hash-keys api)))
+      (if (null? keys) api
+          (if (procedure? (hash-ref api (car keys)))
+            (loop (cdr keys))
+            #f)))))
+
+(define (db:open path)
+  (if (hash? DB-STATE)
+    DB-STATE
+    (let ((api (db:load-api (c-load "libsqlite3.so.0"))))
+      (if (not (hash? api))
+        (set! DB-STATE (hash "mode" "json" "reason" "libsqlite3 不可用，已改用 JSON 原子存档"))
+        (let ((cell (c-alloc 8)))
+          (let ((rc ((hash-ref api "open") path cell)))
+            (if (not (= rc 0))
+              (begin
+                (c-free cell)
+                (set! DB-STATE (hash "mode" "json" "reason" "SQLite 打开失败，已改用 JSON 原子存档")))
+              (let ((conn (c-opaque (db:read-ptr cell))))
+                (c-free cell)
+                ((hash-ref api "busy") conn 3000)
+                (set! DB-API api)
+                (set! DB-STATE (hash "mode" "sqlite" "conn" conn "path" path
+                                     "cell" (c-alloc 8)))
+                DB-STATE))))))))
+
+(define (db:close)
+  (if (and (hash? DB-STATE)
+           (string=? (hash-ref DB-STATE "mode") "sqlite"))
+    (begin
+      ((hash-ref DB-API "close") (hash-ref DB-STATE "conn"))
+      (c-free (hash-ref DB-STATE "cell"))
+      (set! DB-STATE #f)
+      #t)
+    #f))
+
+(define (db:raise msg)
+  (error (string-append "db: " msg)))
+
+(define (db:conn-or-raise)
+  (let ((c (db:conn)))
+    (if c c (db:raise "database is not open"))))
+
+(define (db:exec sql)
+  (let* ((conn (db:conn-or-raise))
+         (rc ((hash-ref DB-API "exec") conn sql (c-opaque 0) (c-opaque 0) (c-opaque 0))))
+    (if (= rc 0)
+      #t
+      (db:raise ((hash-ref DB-API "errmsg") conn)))))
+
+(define (db:bind! stmt i v)
+  (cond
+    ((and (boolean? v) v) ((hash-ref DB-API "bind-int") stmt i 1))
+    ((not v) ((hash-ref DB-API "bind-null") stmt i))
+    ((and (number? v) (inexact? v)) ((hash-ref DB-API "bind-double") stmt i v))
+    ((integer? v) ((hash-ref DB-API "bind-int") stmt i v))
+    ((string? v) ((hash-ref DB-API "bind-text") stmt i v (string-byte-length v) (c-opaque -1)))
+    (else ((hash-ref DB-API "bind-text") stmt i (format "~a" v) (string-byte-length (format "~a" v)) (c-opaque -1)))))
+
+(define (db:column->value stmt i)
+  (let ((t ((hash-ref DB-API "column-type") stmt i)))
+    (cond
+      ((= t 1) ((hash-ref DB-API "column-int") stmt i))
+      ; sqlite3_column_type 2 == FLOAT
+      ((= t 2) ((hash-ref DB-API "column-double") stmt i))
+      ((= t 3) ((hash-ref DB-API "column-text") stmt i))
+      ((= t 4) "")
+      (else #f))))
+
+(define (db:row stmt ncols)
+  (let ((row (hash)))
+    (let loop ((i 0))
+      (if (>= i ncols) row
+          (begin
+            (hash-set! row ((hash-ref DB-API "column-name") stmt i)
+                       (db:column->value stmt i))
+            (loop (+ i 1)))))))
+
+;; params 是 Aura 列表；按 ?1、?2 … 的顺序绑定。
+(define (db:query sql params)
+  (let* ((conn (db:conn-or-raise))
+         (cell (hash-ref DB-STATE "cell"))
+         (rc ((hash-ref DB-API "prepare") conn sql (string-byte-length sql) cell (c-opaque 0))))
+    (if (not (= rc 0))
+      (db:raise ((hash-ref DB-API "errmsg") conn))
+      (let ((ptr (db:read-ptr cell)))
+        (if (= ptr 0)
+          (db:raise "empty statement")
+          (let ((stmt (c-opaque ptr)))
+            (let loop ((ps params) (i 1) (err #f))
+              (if (or err (null? ps))
+                (if err
+                  (begin ((hash-ref DB-API "finalize") stmt)
+                         (db:raise ((hash-ref DB-API "errmsg") conn)))
+                  (let ((ncols ((hash-ref DB-API "column-count") stmt)))
+                    (let rows ((acc (list)) (guard 0))
+                      (let ((s ((hash-ref DB-API "step") stmt)))
+                        (cond
+                          ((= s 100)
+                           (if (>= guard 100000)
+                             (begin ((hash-ref DB-API "finalize") stmt)
+                                    (db:raise "result set too large"))
+                             (rows (cons (db:row stmt ncols) acc) (+ guard 1))))
+                          ((= s 101)
+                           ((hash-ref DB-API "finalize") stmt)
+                           (reverse acc))
+                          (else
+                           (let ((msg ((hash-ref DB-API "errmsg") conn)))
+                             ((hash-ref DB-API "finalize") stmt)
+                             (db:raise msg))))))))
+                (let ((b (db:bind! stmt i (car ps))))
+                  (if (= b 0)
+                    (loop (cdr ps) (+ i 1) #f)
+                    (loop ps i #t)))))))))))
+
+(define (db:query-one sql params)
+  (let ((rows (db:query sql params)))
+    (if (pair? rows) (car rows) #f)))
+
+;; 参数化写入：INSERT / UPDATE / DELETE。返回最后插入的 rowid（没有则 0）。
+(define (db:run sql params)
+  (let* ((conn (db:conn-or-raise))
+         (cell (hash-ref DB-STATE "cell"))
+         (rc ((hash-ref DB-API "prepare") conn sql (string-byte-length sql) cell (c-opaque 0))))
+    (if (not (= rc 0))
+      (db:raise ((hash-ref DB-API "errmsg") conn))
+      (let ((ptr (db:read-ptr cell)))
+        (if (= ptr 0)
+          (db:raise "empty statement")
+          (let ((stmt (c-opaque ptr)))
+            (let loop ((ps params) (i 1) (err #f))
+              (if (or err (null? ps))
+                (if err
+                  (begin ((hash-ref DB-API "finalize") stmt)
+                         (db:raise ((hash-ref DB-API "errmsg") conn)))
+                  (let ((s ((hash-ref DB-API "step") stmt))
+                        (rid ((hash-ref DB-API "last-rowid") conn)))
+                    ((hash-ref DB-API "finalize") stmt)
+                    (if (or (= s 100) (= s 101))
+                      rid
+                      (db:raise ((hash-ref DB-API "errmsg") conn)))))
+                (let ((b (db:bind! stmt i (car ps))))
+                  (if (= b 0)
+                    (loop (cdr ps) (+ i 1) #f)
+                    (loop ps i #t)))))))))))
+
+(define (db:last-insert-rowid)
+  ((hash-ref DB-API "last-rowid") (db:conn-or-raise)))
+
+(define (db:begin!) (db:exec "BEGIN IMMEDIATE") )
+(define (db:commit!) (db:exec "COMMIT"))
+(define (db:rollback!) (try (db:exec "ROLLBACK") (catch (e) #f)))

@@ -1,0 +1,158 @@
+;; lib/http_api.aura — HTTP 路由：JSON 接口与 web/ 静态资源。
+;; 与 WebSocket 共用同一个端口（std/webhook + std/websocket 的 adopt）。
+
+(require "std/string" all:)
+(require "std/list" all:)
+(require "std/fs" all:)
+(require "std/webhook" all:)
+(require "lib/util")
+(require "lib/store")
+(require "lib/profile")
+(require "lib/curriculum")
+(require "lib/rules")
+(require "lib/game")
+
+(define HTTP-STARTED-AT (util:mono-ms))
+
+(define (http:query-int req name default)
+  (let* ((q (hash-ref req "query" ""))
+         (needle (string-append name "="))
+         (i (string-index q needle 0)))
+    (if (< i 0)
+      default
+      (let* ((start (+ i (string-length needle)))
+             (end (let ((j (string-index q "&" start))) (if (< j 0) (string-length q) j)))
+             (v (substring q start end))
+             (n (try (string->number v) (catch (e) #f))))
+        (if (integer? n) n default)))))
+
+(define (http:health req)
+  (util:json-ok
+    (hash "ok" #t
+          "service" "aura-type-pet"
+          "version" "0.1.0"
+          "db" (if (string=? (store:mode) "sqlite") "ok" "ok-json-fallback")
+          "db_mode" (store:mode)
+          "db_reason" (store:reason)
+          "schema_version" 1
+          "uptime_ms" (- (util:mono-ms) HTTP-STARTED-AT))))
+
+(define (http:profile-view)
+  (let ((p (profile:profile))
+        (summary (store:rounds-summary))
+        (conf (profile:confusion-pairs)))
+    (hash "profile" (hash "id" (hash-ref p "id" 1)
+                          "pet" (hash-ref p "pet" "dino")
+                          "stage" (hash-ref p "stage" 1)
+                          "batch" (hash-ref p "batch" 1)
+                          "settings" (hash-ref p "settings" (hash)))
+          "keys" (profile:keys)
+          "stages" (curriculum:stage-view p)
+          "stats" (profile:stats-json)
+          "weak_keys" (profile:weak-keys)
+          "balance" (util:round3 (profile:balance))
+          "confusions" conf
+          "stickers" (store:sticker-list)
+          "summary" summary)))
+
+(define (http:profile req)
+  (util:json-ok (http:profile-view)))
+
+(define (http:pet req)
+  (let ((body (util:parse-body req)))
+    (if (not (hash? body))
+      (util:json-error "请求需要 JSON 对象")
+      (let ((pet (hash-ref body "pet" #f)))
+        (if (profile:pet-set! pet)
+          (util:json-ok (hash "ok" #t "pet" pet))
+          (util:json-error "宠物只能是 dino、owl 或 otter"))))))
+
+(define (http:curriculum req)
+  (util:json-ok
+    (hash "stages" (curriculum:stage-view (profile:profile))
+          "letters" (curriculum:all-keys)
+          "finger-map"
+          (let ((m (hash)))
+            (for-each (lambda (k)
+                        (hash-set! m k (hash "finger" (curriculum:finger k)
+                                             "hand" (curriculum:hand k)
+                                             "label" (curriculum:finger-label k))))
+                      (append (curriculum:all-keys) (list "space")))
+            m))))
+
+(define (http:rules req)
+  (util:json-ok
+    (hash "version" (rules:version)
+          "sexpr" (rules:sexpr)
+          "rules" (rules:current)
+          "stage" (hash-ref (profile:profile) "stage" 1)
+          "speed" (util:round3 (rules:speed-base (hash-ref (profile:profile) "stage" 1)
+                                                 (profile:profile))))))
+
+(define (http:evo-log req)
+  (let ((limit (util:clamp (http:query-int req "limit" 50) 1 500)))
+    (util:json-ok
+      (hash "log"
+            (map (lambda (r)
+                   (hash "id" (hash-ref r "id" 0)
+                         "ts_ms" (hash-ref r "ts_ms" 0)
+                         "decision" (hash-ref r "decision" "")
+                         "reason" (hash-ref r "reason" "")
+                         "plain_text" (hash-ref r "plain_text" "")
+                         "old_version" (hash-ref r "old_version" #f)
+                         "new_version" (hash-ref r "new_version" #f)
+                         "evidence" (let ((e (try (json-parse (hash-ref r "evidence_json" "{}"))
+                                                  (catch (x) (hash)))))
+                                      (if (hash? e) e (hash)))))
+                 (store:log-list limit))))))
+
+;; ── 静态资源 ─────────────────────────────────────────────────
+
+(define (http:static file rel)
+  (let ((path (string-append "web/" rel)))
+    (if (and (file-exists? path) (> (file-size path) 0))
+      (hash "status" 200
+            "headers" (hash "Content-Type" (util:content-type rel)
+                            "Cache-Control" "no-cache"
+                            "X-Content-Type-Options" "nosniff")
+            "body" (file-read path))
+      (if (string-prefix? file "/api")
+        (util:json-error "没有这个接口" 404)
+        (hash "status" 404
+              "headers" (hash "Content-Type" "text/plain; charset=utf-8")
+              "body" "404 找不到那个小页面")))))
+
+(define (http:serve-one dir req)
+  (let ((name (hash-ref (hash-ref req "params" (hash)) "file" "")))
+    (if (util:safe-static-name? name)
+      (http:static (hash-ref req "path" "") (string-append dir name))
+      (hash "status" 404 "headers" (hash "Content-Type" "text/plain; charset=utf-8")
+            "body" "404"))))
+
+(define (http:serve-root req)
+  (http:static "/" "index.html"))
+
+(define (http:make host port)
+  (let ((s (webhook:make (hash "host" host "port" port
+                               "max-body" 262144
+                               "keep-alive" #t))))
+    (webhook:route! s "/" (list "GET") http:serve-root)
+    (webhook:route! s "/:file" (list "GET")
+                    (lambda (req) (http:serve-one "" req)))
+    (webhook:route! s "/js/:file" (list "GET")
+                    (lambda (req) (http:serve-one "js/" req)))
+    (webhook:route! s "/css/:file" (list "GET")
+                    (lambda (req) (http:serve-one "css/" req)))
+    (webhook:route! s "/assets/:file" (list "GET")
+                    (lambda (req) (http:serve-one "assets/" req)))
+    (webhook:route! s "/api/health" (list "GET") http:health)
+    (webhook:route! s "/api/profile" (list "GET" "POST") http:profile)
+    (webhook:route! s "/api/profile/pet" (list "POST") http:pet (hash "public" #t))
+    (webhook:route! s "/api/curriculum" (list "GET") http:curriculum)
+    (webhook:route! s "/api/rules" (list "GET") http:rules)
+    (webhook:route! s "/api/evo/log" (list "GET") http:evo-log)
+    s))
+
+(define (http:start! s)
+  (webhook:start! s)
+  s)
