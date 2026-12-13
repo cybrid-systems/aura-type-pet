@@ -77,55 +77,51 @@
 (define (validate:form-list? x) (pair? x))
 
 (define (validate:check-slot slot params)
-  ; → #f | 错误字符串
+  ; → #f | 错误字符串。按固定参数表遍历，不依赖 hash key 列表。
   (if (not (member slot (validate:slots)))
     (string-append "不认识的槽: " slot)
-    (let loop ((pks (hash-keys params)) (err #f))
-      (cond
-        (err err)
-        ((null? pks) #f)
-        (else
-         (let* ((param (car pks))
-                (spec (validate:spec slot param)))
-           (cond
-             ((not spec)
-              (loop '() (string-append slot " 里不认识的参数: " param)))
-             ((not (validate:value-ok? (hash-ref params param)
-                        (list-ref spec 2) (list-ref spec 3) (list-ref spec 4)))
-              (loop '() (string-append param " 的值不在允许范围（"
-                                       (format "~a" (list-ref spec 3)) " ~ "
-                                       (format "~a" (list-ref spec 4)) "）")))
-             (else (loop (cdr pks) #f)))))))))
+    (let ((known (validate:slot-params slot)))
+      (let loop ((ps known) (err #f))
+        (cond
+          (err err)
+          ((null? ps)
+           (if (> (hash-length params) (length known))
+             (string-append slot " 里有不认识的参数")
+             #f))
+          (else
+           (let* ((param (car ps))
+                  (spec (validate:spec slot param))
+                  (v (hash-ref params param 'missing)))
+             (cond
+               ((eq? v 'missing)
+                (loop '() (string-append slot " 缺少参数: " param)))
+               ((not (validate:value-ok? v
+                          (list-ref spec 2) (list-ref spec 3) (list-ref spec 4)))
+                (loop '() (string-append param " 的值不在允许范围（"
+                                         (format "~a" (list-ref spec 3)) " ~ "
+                                         (format "~a" (list-ref spec 4)) "）")))
+               (else (loop (cdr ps) #f))))))))))
 
 (define (validate:check-slots slots)
   ; → #{ok, rules} | #{ok:#f,error}
-  (let loop ((sks (hash-keys slots)) (err #f))
+  (let loop ((ss (validate:slots)) (seen 0) (err #f))
     (cond
       (err (hash "ok" #f "error" err))
-      ((null? sks)
-       (let ((missing
-               (let loop2 ((specs evo:specs) (acc (list)))
-                 (cond
-                   ((null? specs) (reverse acc))
-                   (else
-                     (let* ((spec (car specs))
-                            (slot (car spec))
-                            (param (car (cdr spec)))
-                            (sh (hash-ref slots slot #f)))
-                       (if (or (not (hash? sh))
-                               (not (member param (hash-keys sh))))
-                         (loop2 (cdr specs) (cons (string-append slot "." param) acc))
-                         (loop2 (cdr specs) acc))))))))
-         (if (pair? missing)
-           (hash "ok" #f "error" (string-append "规则缺少参数: "
-                                                (string-join missing ", ")))
-           (hash "ok" #t "rules" slots))))
+      ((null? ss)
+       (if (> (hash-length slots) seen)
+         (hash "ok" #f "error" "规则里有不认识的槽")
+         (hash "ok" #t "rules" slots)))
       (else
-       (let* ((slot (car sks))
-              (err2 (validate:check-slot slot (hash-ref slots slot (hash)))))
-         (loop (cdr sks) err2))))))
+       (let* ((slot (car ss))
+              (params (hash-ref slots slot 'missing)))
+         (if (eq? params 'missing)
+           (loop '() seen (string-append "规则缺少槽: " slot))
+           (loop (cdr ss) (+ seen 1) (validate:check-slot slot params))))))))
 
-(define (validate:text text)
+(define VALIDATE-CACHE (hash))
+(define VALIDATE-CACHE-N 0)
+
+(define (validate:compute text)
   (let ((p (sexpr:parse text)))
     (if (not (hash-ref p "ok" #f))
       (hash "ok" #f "error" (hash-ref p "error" "解析失败"))
@@ -133,6 +129,20 @@
         (if (hash-ref v "ok" #f)
           (hash "ok" #t "rules" (hash-ref v "rules") "sexpr" text)
           v)))))
+
+;; 同一段规则文本在一次进程里只解析/校验一次；规则更新频率不高，
+;; 但重复校验会放大 nightly 在长分配循环里的 GC 抖动。
+(define (validate:text text)
+  (let ((hit (hash-ref VALIDATE-CACHE text #f)))
+    (if (hash? hit)
+      hit
+      (let ((res (validate:compute text)))
+        (if (> VALIDATE-CACHE-N 96)
+          (begin (set! VALIDATE-CACHE (hash)) (set! VALIDATE-CACHE-N 0))
+          #f)
+        (set! VALIDATE-CACHE (hash-set VALIDATE-CACHE text res))
+        (set! VALIDATE-CACHE-N (+ VALIDATE-CACHE-N 1))
+        res))))
 
 (define (validate:rules-equal? a b)
   (string=? (json-encode a) (json-encode b)))

@@ -23,10 +23,25 @@
       <div class="hud-right">
         <span id="stars" class="stars"><span class="star-icon"></span><span id="star-count">0</span></span>
         <button id="mute-btn" class="pill" type="button" aria-pressed="false">声音：开</button>
+        <button id="map-btn" class="pill" type="button">关卡地图</button>
         <button id="stickers-btn" class="pill" type="button">贴纸册</button>
       </div>
     </header>
 
+    <div id="round-progress" aria-hidden="true"><span id="round-progress-fill"></span><i id="round-progress-flower"></i></div>
+    <canvas id="keyboard" aria-label="彩色手指软键盘"></canvas>
+    <div id="boss-panel" class="boss-panel hidden" role="status" aria-live="polite">
+      <div class="boss-face" id="boss-face">
+        <span class="boss-eye left"></span><span class="boss-eye right"></span>
+        <span class="boss-mouth"></span><span class="boss-zzz">Zzz</span>
+      </div>
+      <div class="boss-copy">
+        <strong>叫醒打瞌睡的小 Boss</strong>
+        <span id="boss-tip">连续按对字母，它就会醒来。</span>
+        <span id="boss-count">0 / 4</span>
+      </div>
+      <div id="boss-target" class="boss-target">F</div>
+    </div>
     <div id="hint" class="hint" role="status" aria-live="polite"></div>
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
     <div id="conn" class="conn hidden">稍等一下下，泡泡马上回来～</div>
@@ -36,8 +51,20 @@
         <h1>泡泡宠物打字大冒险</h1>
         <p class="sub">只和 26 个字母做朋友。选一只宠物，一起接住彩虹泡泡吧。</p>
         <div id="pet-list" class="pet-list"></div>
-        <button id="start-btn" class="big" type="button">开始冒险</button>
-        <p class="tip">按键盘上的字母键；按错了也没关系，宠物会等你。</p>
+        <div class="start-actions">
+          <button id="start-btn" class="big" type="button">开始冒险</button>
+          <button id="map-btn2" class="pill" type="button">看看关卡地图</button>
+        </div>
+        <p class="tip">按键盘上的字母键，或用手指点下面的彩色键盘；按错了也没关系，宠物会等你。</p>
+      </div>
+    </section>
+
+    <section id="map-screen" class="overlay hidden">
+      <div class="panel map-panel">
+        <h2>五个小岛</h2>
+        <p class="sub">一步一步来，每个小岛都藏着新的字母朋友。</p>
+        <div id="stage-map" class="stage-map"></div>
+        <button id="map-close" class="big" type="button">回去玩</button>
       </div>
     </section>
 
@@ -73,6 +100,7 @@
   <script src="/js/pets.js"></script>
   <script src="/js/scene.js"></script>
   <script src="/js/net.js"></script>
+  <script src="/js/keyboard.js"></script>
   <script src="/js/game.js"></script>
 </body>
 </html>

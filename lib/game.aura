@@ -12,15 +12,33 @@
 (require "lib/store")
 (require "lib/evo/engine")
 
-(define WAVES-PER-ROUND 6)
+(define WAVES-PER-ROUND 8)
 (define GAME-SESSIONS (hash))
+(define GAME-SUMMARIES (hash))
+
+(define (game:remember-summary! round-id sum)
+  (if (>= (hash-length GAME-SUMMARIES) 8)
+    (set! GAME-SUMMARIES (hash))
+    #f)
+  (hash-set! GAME-SUMMARIES round-id sum)
+  sum)
 
 (define (game:session round-id)
   (hash-ref GAME-SESSIONS round-id #f))
 
+(define MAX-GAME-SESSIONS 24)
+
 (define (game:put-session! round-id s)
+  ; 单机只有一个孩子；旧局会话（比如页面直接关掉）不能无限占用 cell heap。
+  (if (>= (hash-length GAME-SESSIONS) MAX-GAME-SESSIONS)
+    (set! GAME-SESSIONS (hash))
+    #f)
   (hash-set! GAME-SESSIONS round-id s)
   s)
+
+(define (game:drop-session! round-id)
+  (set! GAME-SESSIONS (hash-remove GAME-SESSIONS round-id))
+  #t)
 
 (define (game:wave-size stage)
   (if (= stage 1)
@@ -168,9 +186,10 @@
     (game:put-session! round-id
       (hash "round_id" round-id "stage" stage "wave" 1
             "hits" 0 "misses" 0 "combo" 0 "best_combo" 0
-            "stars" 0 "shield" #f "boss_woken" #f "boss_hits" 0
-            "bubbles" waves "mastery0" mastery0
+            "stars" 0 "shield" #f "boss_woken" #f
+            "bubbles" waves "mastery0" mastery0 "seen" (hash)
             "started_at_ms" (util:now-ms)))
+    (game:note-seen! (game:session round-id) waves)
     (game:plan-message round-id 1 waves #t)))
 
 (define (game:next-wave! round-id)
@@ -185,6 +204,7 @@
         (hash-set! s "wave" next)
         (hash-set! s "bubbles" bubbles)
         (hash-set! s "shield" #f)
+        (game:note-seen! s bubbles)
         (game:plan-message round-id next bubbles has-more)))))
 
 ;; ── 按键 ─────────────────────────────────────────────────────
@@ -275,14 +295,19 @@
 
 ;; ── 局末 ─────────────────────────────────────────────────────
 
-(define (game:practiced-letters session)
-  (let ((seen (hash)))
+(define (game:note-seen! session bubbles)
+  (let ((seen (hash-ref session "seen" (hash))))
     (for-each (lambda (b)
                 (let ((k (hash-ref b "expected" "")))
                   (if (and (>= (string-length k) 1) (not (string=? k "space")))
                     (hash-set! seen k #t)
                     #f)))
-              (hash-ref session "bubbles" '()))
+              bubbles)
+    (hash-set! session "seen" seen)
+    #t))
+
+(define (game:practiced-letters session)
+  (let ((seen (hash-ref session "seen" (hash))))
     (let loop ((ks (curriculum:all-keys)) (acc (list)))
       (if (null? ks) (reverse acc)
           (if (hash-ref seen (car ks) #f)
@@ -300,33 +325,180 @@
               (loop (cdr ks) (cons (car ks) acc))
               (loop (cdr ks) acc)))))))
 
+(define (game:summary round-id message)
+  (let* ((s (game:session round-id))
+         (stage (hash-ref s "stage" 1))
+         (hits (hash-ref s "hits" 0))
+         (misses (hash-ref s "misses" 0))
+         (rate (if (= (+ hits misses) 0) 0.0 (/ (exact->inexact hits) (+ hits misses))))
+         (adv (profile:maybe-advance!)))
+    (game:remember-summary! round-id
+     (hash "type" "summary"
+          "round_id" round-id
+          "stage" (hash-ref (profile:profile) "stage" stage)
+          "hits" hits
+          "misses" misses
+          "accuracy" (util:round3 rate)
+          "best_combo" (hash-ref s "best_combo" 0)
+          "boss_woken" (hash-ref s "boss_woken" #f)
+          "practiced" (game:practiced-letters s)
+          "improved" (game:improved-letters s)
+          "stickers" (store:sticker-list)
+          "stage_unlock" (if (hash-ref adv "promoted" #f)
+                           (hash  "stage" (hash-ref adv "stage")
+                                 "batch" (hash-ref adv "batch")
+                                 "message" (hash-ref adv "reason" "解锁新阶段啦"))
+                           #f)
+          "message" message))))
+
+(define (game:boss-letters n)
+  (let ((keys (filter (lambda (k) (not (string=? k "space"))) (profile:keys))))
+    (if (null? keys) (list "f")
+        (let loop ((i 0) (acc (list)))
+          (if (>= i n) (reverse acc)
+              (loop (+ i 1)
+                    (cons (list-ref keys
+                                    (modulo (random-integer-0 (length keys))
+                                            (length keys)))
+                          acc)))))))
+
+(define (game:round-ended! round-id)
+  (let ((s (game:session round-id)))
+    (if (not (hash? s)) #f
+        (let* ((hits (hash-ref s "hits" 0))
+               (misses (hash-ref s "misses" 0)))
+          (store:round-end! round-id hits misses #f (rules:version))
+          (hash-set! s "ended" #t)
+          #t))))
+
 (define (game:end-round! round-id)
   (let ((s (game:session round-id)))
     (if (not (hash? s))
       #f
-      (let* ((stage (hash-ref s "stage" 1))
-             (hits (hash-ref s "hits" 0))
-             (misses (hash-ref s "misses" 0))
-             (rate (if (= (+ hits misses) 0) 0.0 (/ (exact->inexact hits) (+ hits misses))))
-             (boss (hash-ref s "boss_woken" #f)))
-        (store:round-end! round-id hits misses boss (rules:version))
-        (let ((adv (profile:maybe-advance!)))
-          (hash "type" "summary"
-                "round_id" round-id
-                "stage" (hash-ref (profile:profile) "stage" stage)
-                "hits" hits
-                "misses" misses
-                "accuracy" (util:round3 rate)
-                "best_combo" (hash-ref s "best_combo" 0)
-                "boss_woken" boss
-                "practiced" (game:practiced-letters s)
-                "improved" (game:improved-letters s)
-                "stickers" (store:sticker-list)
-                "stage_unlock" (if (hash-ref adv "promoted" #f)
-                                 (hash "stage" (hash-ref adv "stage")
-                                       "batch" (hash-ref adv "batch")
-                                       "message" (hash-ref adv "reason" "解锁新阶段啦"))
-                                 #f)
-                "message" (if (> rate 0.0)
-                            "今天的小手很稳，宠物吃饱啦"
-                            "慢慢来，宠物在等你哦")))))))
+      (if (hash-ref s "ended" #f)
+        #f
+        (begin
+          (game:round-ended! round-id)
+          (let* ((required (rules:boss-wake-hits))
+                 (limit-s (rules:boss-time-limit-s))
+                 (letters (game:boss-letters (+ required 3))))
+            (hash-set! s "boss-active" #t)
+            (hash-set! s "boss-hits" 0)
+            (hash-set! s "boss_woken" #f)
+            (hash-set! s "boss-required" required)
+            (hash-set! s "boss-start" (util:mono-ms))
+            (hash-set! s "boss-limit-s" limit-s)
+            (hash "type" "boss_start"
+                  "round_id" round-id
+                  "required" required
+                  "time_limit_s" limit-s
+                  "letters" letters
+                  "message" "打瞌睡的小 Boss 出现了，连续按对字母叫醒它吧。")))))))
+
+(define (game:boss-sticker! )
+  (let* ((owned (store:sticker-list))
+         (all (list "party-hat" "scarf" "glasses" "crown" "bow-tie" "flag"))
+         (fresh (let loop ((xs all))
+                  (cond ((null? xs) #f)
+                        ((member (car xs) owned) (loop (cdr xs)))
+                        (else (car xs))))))
+    (let ((pick (if fresh fresh "party-hat")))
+      (store:add-sticker! pick)
+      pick)))
+
+(define (game:sticker-label id)
+  (cond ((string=? id "party-hat") "派对帽")
+        ((string=? id "scarf") "软软围巾")
+        ((string=? id "glasses") "圆框眼镜")
+        ((string=? id "crown") "星星皇冠")
+        ((string=? id "bow-tie") "蝴蝶结")
+        ((string=? id "flag") "彩虹小旗")
+        (else "小贴纸")))
+
+;; 返回要依次发给客户端的消息列表。
+(define (game:boss-event! msg)
+  (let* ((rid (hash-ref msg "round_id" #f))
+         (s (if rid (game:session rid) #f))
+         (action (hash-ref msg "action" "")))
+    (if (not (hash? s))
+      (list (hash "type" "error" "error" "找不到这一局的 Boss"))
+      (let* ((limit (* (hash-ref s "boss-limit-s" 25) 1000))
+             (elapsed (- (util:mono-ms) (hash-ref s "boss-start" (util:mono-ms))))
+             (timed-out (or (string=? action "timeout") (> elapsed limit))))
+        (cond
+          (timed-out
+           (begin
+             (hash-set! s "boss-active" #f)
+             (store:round-boss! rid #f)
+             (let ((sum (game:summary rid "Boss 翻个身继续睡，下次再来叫醒它吧。")))
+               (game:drop-session! rid)
+               (list sum))))
+          ((string=? action "miss")
+           (hash-set! s "boss-hits" 0)
+           (list (hash "type" "boss_feedback"
+                       "hit" #f "hits" 0
+                       "required" (hash-ref s "boss-required" 4)
+                       "message" "Boss 翻了个身，连击重新开始，慢慢来。")))
+          ((string=? action "hit")
+           (let ((n (+ (hash-ref s "boss-hits" 0) 1)))
+             (hash-set! s "boss-hits" n)
+             (if (>= n (hash-ref s "boss-required" 4))
+               (let* ((sticker (game:boss-sticker!))
+                      (label (game:sticker-label sticker)))
+                 (hash-set! s "boss-active" #f)
+                 (hash-set! s "boss_woken" #t)
+                 (store:round-boss! rid #t)
+                 (let ((sum (game:summary rid "你叫醒了打瞌睡的小 Boss，贴纸册又丰富啦！")))
+                   (game:drop-session! rid)
+                   (list (hash "type" "reward"
+                               "sticker" sticker
+                               "label" label
+                               "message" (string-append "叫醒 Boss 啦！获得" label "。"))
+                         sum)))
+               (list (hash "type" "boss_feedback"
+                           "hit" #t "hits" n
+                           "required" (hash-ref s "boss-required" 4)
+                           "message" "按对啦，Boss 快醒了。")))))
+          (else
+           (list (hash "type" "error" "error" "不认识的 Boss 动作")))))))
+)
+
+;; 给 WebSocket 丢消息时的 HTTP 兜底：按 round_id 取回当前阶段/当前波/Boss/总结。
+(define (game:latest-round-id)
+  (let ((ids (append (hash-keys GAME-SESSIONS) (hash-keys GAME-SUMMARIES))))
+    (if (null? ids) #f
+        (let loop ((xs (cdr ids)) (best (car ids)))
+          (if (null? xs) best
+              (loop (cdr xs) (if (> (car xs) best) (car xs) best)))))))
+
+(define (game:latest-state)
+  (let ((rid (game:latest-round-id)))
+    (if rid (game:state rid) (hash "ok" #f "error" "还没有开始过一局"))))
+
+(define (game:state round-id)
+  (cond
+    ((not (number? round-id)) (hash "ok" #f "error" "缺少 round_id"))
+    (else
+     (let ((s (game:session round-id))
+           (sum (hash-ref GAME-SUMMARIES round-id #f)))
+       (cond
+         ((hash? s)
+          (if (hash-ref s "boss-active" #f)
+            (hash "ok" #t
+                  "phase" "boss"
+                  "boss" (hash "type" "boss_start"
+                               "round_id" round-id
+                               "required" (hash-ref s "boss-required" 4)
+                               "time_limit_s" (hash-ref s "boss-limit-s" 25)
+                               "letters" (hash-ref s "boss-letters" '())
+                               "hits" (hash-ref s "boss-hits" 0)
+                               "message" "打瞌睡的小 Boss 出现了，连续按对字母叫醒它吧。"))
+            (hash "ok" #t
+                  "phase" "playing"
+                  "plan" (game:plan-message round-id
+                                            (hash-ref s "wave" 1)
+                                            (hash-ref s "bubbles" '())
+                                            (< (hash-ref s "wave" 1) WAVES-PER-ROUND)))))
+         ((hash? sum)
+          (hash "ok" #t "phase" "finished" "summary" sum))
+         (else (hash "ok" #f "error" "这一局找不到啦")))))))

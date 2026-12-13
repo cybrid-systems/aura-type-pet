@@ -9,6 +9,8 @@
         onHit: (bubble) => this.onHit(bubble),
         onMiss: (bubble) => this.onMiss(bubble)
       });
+      this.keyboard = new TP.SoftKeyboard(TP.$('#keyboard'), (key, shift) => this.pressKey(key, shift));
+      this.scene.setBottomInset(this.keyboard.H + 26);
       this.sound = new TP.Sound();
       this.net = new TP.Net((msg) => this.onMessage(msg), (status) => this.onConn(status));
 
@@ -28,6 +30,18 @@
       this.lastSpeed = null;
       this.petLock = 0;
       this.roundStartAttempts = 0;
+      this.minWaveMs = 10500;
+      this.waveStartedAt = 0;
+      this.waveEndTimer = 0;
+      this.nextCarnival = 20;
+      this.inBoss = false;
+      this.boss = null;
+      this.bossLetters = [];
+      this.bossIndex = 0;
+      this.bossHits = 0;
+      this.bossRequired = 4;
+      this.bossStart = 0;
+      this.bossTimeoutSent = false;
       this.muted = this.sound.muted;
 
       this.bindUI();
@@ -57,6 +71,17 @@
       TP.$('#sticker-close').addEventListener('click', () => {
         TP.$('#sticker-screen').classList.add('hidden');
       });
+      const openMap = () => {
+        this.sound.ensure();
+        this.sound.click();
+        this.renderStageMap();
+        TP.$('#map-screen').classList.remove('hidden');
+      };
+      TP.$('#map-btn').addEventListener('click', openMap);
+      TP.$('#map-btn2').addEventListener('click', openMap);
+      TP.$('#map-close').addEventListener('click', () => {
+        TP.$('#map-screen').classList.add('hidden');
+      });
       TP.$('#again-btn').addEventListener('click', () => {
         this.sound.click();
         this.startRound();
@@ -71,8 +96,14 @@
       window.addEventListener('keydown', (e) => this.onKeyDown(e));
       window.addEventListener('pointerdown', () => this.sound.ensure(), { once: false });
       window.setInterval(() => {
-        if (this.playing && this.roundStart && !this.roundEnding && Date.now() - this.roundStart > 125000) {
+        if (this.playing && this.roundStart && !this.roundEnding && !this.inBoss &&
+            Date.now() - this.roundStart > 125000) {
           this.endRound('time');
+        }
+        if (this.inBoss && !this.bossTimeoutSent && Date.now() - this.bossStart > this.bossLimitMs) {
+          this.bossTimeoutSent = true;
+          this.command({ type: 'boss_event', round_id: this.roundId, action: 'timeout' });
+          TP.$('#boss-tip').textContent = 'Boss 翻个身继续睡，下次再来叫醒它吧。';
         }
       }, 1000);
     }
@@ -134,7 +165,11 @@
     }
 
     async api(path, options) {
-      const res = await fetch(path, options);
+      const opts = Object.assign({}, options || {});
+      if (!opts.signal && typeof AbortSignal !== 'undefined' && AbortSignal.timeout) {
+        opts.signal = AbortSignal.timeout(5000);
+      }
+      const res = await fetch(path, opts);
       const text = await res.text();
       let data = null;
       try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
@@ -195,6 +230,19 @@
       this.roundStart = 0;
       this.combo = 0;
       this.stars = 0;
+      this.nextCarnival = 20;
+      this.waveStartedAt = 0;
+      this.inBoss = false;
+      this.boss = null;
+      this.bossHits = 0;
+      this.endAttempts = 0;
+      this.lastReward = null;
+      this.lastSummaryRound = null;
+      window.clearTimeout(this.waveEndTimer);
+      window.clearTimeout(this.statePollTimer);
+      window.clearTimeout(this.startTimer);
+      TP.$('#boss-panel').classList.add('hidden');
+      this.keyboard.setBossTarget(null);
       this.scene.resetRound();
       this.scene.setStage(this.profile.stage || 1);
       this.scene.setPet(this.profile.pet);
@@ -204,36 +252,129 @@
       this.tryStartRound();
     }
 
+    handlePlan(msg) {
+      if (!msg || !msg.round_id) return;
+      if (this.wavePlan && this.wavePlan.round_id === msg.round_id &&
+          this.wavePlan.wave === msg.wave) return;
+      this.roundId = msg.round_id;
+      this.wavePlan = msg;
+      this.playing = true;
+      this.roundStartAttempts = 0;
+      window.clearTimeout(this.startTimer);
+      if (!this.roundStart) this.roundStart = Date.now();
+      this.waveStartedAt = Date.now();
+      this.scene.setStage(msg.stage || this.profile.stage || 1);
+      if (msg.rule) this.scene.ruleUpdate({
+        speed: msg.rule.speed,
+        weak_key_size: msg.rule.weak_key_size
+      });
+      this.scene.startWave(msg);
+      TP.$('#stage-name').textContent = TP.stageName(msg.stage || this.profile.stage);
+    }
+
+    scheduleStatePoll(rid, wait) {
+      if (!rid) return;
+      window.clearTimeout(this.statePollTimer);
+      this.statePollTimer = window.setTimeout(() => this.pollRoundState(rid), wait || 1500);
+    }
+
+    async pollLatestState(attempt) {
+      try {
+        const st = await this.api('/api/round/latest');
+        this.applyState(st);
+        if (!this.playing && !this.inBoss && attempt < 4) {
+          window.setTimeout(() => this.pollLatestState(attempt + 1), 1200);
+        }
+      } catch (e) {
+        if (attempt < 4) window.setTimeout(() => this.pollLatestState(attempt + 1), 1400);
+      }
+    }
+
+    async pollRoundState(rid) {
+      if (!rid) return;
+      try {
+        const st = await this.api('/api/round/state?round_id=' + encodeURIComponent(rid));
+        this.applyState(st);
+      } catch (e) {
+        /* 断线时静默，WebSocket 会自己重连 */
+      }
+    }
+
+    applyState(st) {
+      if (!st || !st.ok) return;
+      if (st.phase === 'finished' && st.summary) {
+        if (this.lastSummaryRound !== st.summary.round_id) this.showSummary(st.summary);
+        return;
+      }
+      if (st.phase === 'boss' && st.boss) {
+        if (!this.inBoss) this.startBoss(st.boss);
+        else {
+          this.bossHits = st.boss.hits || this.bossHits;
+          this.updateBossPanel();
+        }
+        if (!this.roundEnding) this.roundEnding = true;
+        return;
+      }
+      if (st.phase === 'playing' && st.plan) {
+        if (!this.wavePlan || st.plan.round_id !== this.roundId || st.plan.wave > this.wavePlan.wave) {
+          this.handlePlan(st.plan);
+        }
+        if (this.roundEnding && !this.inBoss && this.endAttempts < 3) {
+          this.endAttempts += 1;
+          this.command({ type: 'round_end', round_id: st.plan.round_id, reason: 'retry' });
+          this.scheduleStatePoll(st.plan.round_id, 1500);
+        } else if (!this.roundEnding) {
+          this.scheduleStatePoll(st.plan.round_id, 1800);
+        }
+      }
+    }
+
     tryStartRound() {
       if (this.playing) return;
       window.clearTimeout(this.startTimer);
-      if (this.net.send({ type: 'round_start' })) {
-        this.roundStartAttempts = (this.roundStartAttempts || 0) + 1;
-        this.startTimer = window.setTimeout(() => {
-          if (!this.playing && this.roundStartAttempts < 4) {
-            this.toast('再等一下下，泡泡正在飘过来…');
-            this.tryStartRound();
-          }
-        }, 1700);
-      } else {
-        this.startTimer = window.setTimeout(() => this.tryStartRound(), 700);
-      }
+      this.roundStartAttempts = (this.roundStartAttempts || 0) + 1;
+      this.command({ type: 'round_start' }).then(() => {
+        if (this.playing) return;
+        this.pollLatestState(0);
+        if (this.roundStartAttempts < 4) {
+          this.toast('再等一下下，泡泡正在飘过来…');
+          this.startTimer = window.setTimeout(() => this.tryStartRound(), 1200);
+        }
+      });
     }
 
     onWaveDone(plan) {
       if (!this.playing || this.roundEnding) return;
       const last = plan && plan.has_more === false;
-      if (last) {
-        this.endRound('done');
-      } else {
-        this.net.send({ type: 'wave_end', round_id: this.roundId });
+      const elapsed = Date.now() - (this.waveStartedAt || Date.now());
+      const wait = Math.max(0, this.minWaveMs - elapsed);
+      const roundElapsed = this.roundStart ? Date.now() - this.roundStart : 0;
+      window.clearTimeout(this.waveEndTimer);
+      if (roundElapsed > 115000) {
+        this.endRound('time');
+        return;
       }
+      if (last && roundElapsed + wait > 122000) {
+        this.endRound('time');
+        return;
+      }
+      if (wait > 0) this.showHint('小手真快，等下一波泡泡排好队～');
+      this.waveEndTimer = window.setTimeout(() => {
+        if (!this.playing || this.roundEnding) return;
+        if (last) this.endRound('done');
+        else {
+          this.command({ type: 'wave_end', round_id: this.roundId });
+          this.scheduleStatePoll(this.roundId, 2000);
+        }
+      }, wait);
     }
 
     endRound(reason) {
       if (!this.playing || this.roundEnding) return;
       this.roundEnding = true;
-      this.net.send({ type: 'round_end', round_id: this.roundId, reason });
+      this.endAttempts = 1;
+      this.command({ type: 'round_end', round_id: this.roundId, reason });
+      this.scheduleStatePoll(this.roundId, 1400);
     }
 
     onHit(bubble) {
@@ -245,6 +386,12 @@
       this.stars = Math.max(this.stars, this.combo);
       TP.$('#star-count').textContent = String(this.stars);
       this.scene.setStars(this.stars);
+      if (this.stars >= this.nextCarnival) {
+        this.nextCarnival += 20;
+        this.scene.carnival(performance.now());
+        this.sound.rainbow();
+        this.toast('彩虹狂欢！泡泡变慢了，和小宠物一起飞一会儿。');
+      }
     }
 
     onMiss() {
@@ -253,7 +400,7 @@
     }
 
     onKeyDown(e) {
-      if (!this.playing) return;
+      if (!this.playing && !this.inBoss) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       let key = null;
       if (e.key === ' ' || e.code === 'Space') key = 'space';
@@ -261,18 +408,28 @@
       if (!key) return;
       e.preventDefault();
       this.sound.ensure();
+      this.keyboard.pressVisual(key);
+      this.pressKey(key, e.shiftKey);
+    }
+
+    pressKey(key, shift) {
+      if (this.inBoss) {
+        this.bossKey(key);
+        return;
+      }
+      if (!this.playing) return;
       const now = performance.now();
-      const action = this.scene.key(key, e.shiftKey);
+      const action = this.scene.key(key, shift);
       if (!action) return;
       const wallNow = Date.now();
       const shown = bubbleShownAt(action.bubble, now);
-      this.net.send({
+      this.command({
         type: 'key_event',
         round_id: this.roundId,
         bubble_id: action.bubble.data.id,
         expected: action.expected,
         pressed: key,
-        shift: !!e.shiftKey,
+        shift: !!shift,
         shown_at_ms: shown,
         pressed_at_ms: wallNow
       });
@@ -285,7 +442,100 @@
       }
     }
 
+    bossKey(key) {
+      if (!this.inBoss || !this.bossLetters.length) return;
+      const wanted = this.bossLetters[Math.min(this.bossIndex, this.bossLetters.length - 1)];
+      if (key === 'space' || key !== wanted) {
+        this.command({ type: 'boss_event', round_id: this.roundId, action: 'miss' });
+        this.bossHits = 0;
+        this.bossIndex = 0;
+        this.updateBossPanel();
+        this.sound.miss();
+        const panel = TP.$('#boss-panel');
+        panel.classList.remove('wobble');
+        void panel.offsetWidth;
+        panel.classList.add('wobble');
+        this.showHint('Boss 翻了个身，连击重新开始，慢慢来。');
+        return;
+      }
+      this.command({ type: 'boss_event', round_id: this.roundId, action: 'hit' });
+      this.scheduleStatePoll(this.roundId, 1600);
+      this.sound.hit();
+      this.sound.combo(this.bossHits + 1);
+      const panel = TP.$('#boss-panel');
+      panel.classList.remove('happy');
+      void panel.offsetWidth;
+      panel.classList.add('happy');
+      this.hideHint();
+    }
+
+    startBoss(msg) {
+      window.clearTimeout(this.statePollTimer);
+      if (this.inBoss && this.boss && this.boss.round_id === msg.round_id) return;
+      this.inBoss = true;
+      this.boss = msg;
+      this.bossLetters = Array.isArray(msg.letters) && msg.letters.length ? msg.letters : ['f', 'j', 'd', 'k', 's', 'l'];
+      this.bossIndex = 0;
+      this.bossHits = 0;
+      this.bossRequired = msg.required || 4;
+      this.bossStart = Date.now();
+      this.bossLimitMs = Math.max(5000, (msg.time_limit_s || 25) * 1000);
+      this.bossTimeoutSent = false;
+      this.roundEnding = true;
+      this.scene.finishRound();
+      this.scene.sleepy();
+      TP.$('#boss-panel').classList.remove('hidden');
+      TP.$('#boss-panel').classList.remove('happy', 'wobble');
+      TP.$('#boss-tip').textContent = '连续按对 ' + this.bossRequired + ' 个字母，它就会醒来。';
+      this.updateBossPanel();
+      this.sound.click();
+    }
+
+    updateBossPanel() {
+      const key = this.bossLetters[Math.min(this.bossIndex, this.bossLetters.length - 1)] || 'f';
+      TP.$('#boss-target').textContent = key.toUpperCase();
+      TP.$('#boss-count').textContent = this.bossHits + ' / ' + this.bossRequired;
+      this.keyboard.setBossTarget(key);
+      this.keyboard.targetFinger = TP.keyboardFinger(key);
+    }
+
+    updateRoundProgress() {
+      if (!this.roundStart) {
+        TP.$('#round-progress-fill').style.width = '0%';
+        TP.$('#round-progress-flower').style.left = '0%';
+        return;
+      }
+      const p = TP.clamp((Date.now() - this.roundStart) / 100000, 0, 1);
+      const pct = (p * 100).toFixed(1) + '%';
+      TP.$('#round-progress-fill').style.width = pct;
+      TP.$('#round-progress-flower').style.left = pct;
+    }
+
     onMessage(msg) {
+      this.applyMessage(msg);
+    }
+
+    async command(msg) {
+      try {
+        const d = await this.api('/api/game/command', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(msg)
+        });
+        if (d && Array.isArray(d.messages)) this.handleMessages(d.messages);
+        return d;
+      } catch (e) {
+        if (this.roundId) this.scheduleStatePoll(this.roundId, 900);
+        return null;
+      }
+    }
+
+    handleMessages(list) {
+      (list || []).forEach((m) => this.applyMessage(m));
+    }
+
+    applyMessage(msg) {
+      if (!msg || !msg.type) return;
       switch (msg.type) {
         case 'ready':
           this.net.setHello({ type: 'hello' });
@@ -305,23 +555,9 @@
           this.renderPetCards();
           break;
         }
-        case 'round_plan': {
-          if (!msg.round_id) return;
-          this.roundId = msg.round_id;
-          this.wavePlan = msg;
-          this.playing = true;
-          this.roundStartAttempts = 0;
-          window.clearTimeout(this.startTimer);
-          if (!this.roundStart) this.roundStart = Date.now();
-          this.scene.setStage(msg.stage || this.profile.stage || 1);
-          if (msg.rule) this.scene.ruleUpdate({
-            speed: msg.rule.speed,
-            weak_key_size: msg.rule.weak_key_size
-          });
-          this.scene.startWave(msg);
-          TP.$('#stage-name').textContent = TP.stageName(msg.stage || this.profile.stage);
+        case 'round_plan':
+          this.handlePlan(msg);
           break;
-        }
         case 'feedback':
           if (msg.hint) this.showHint(msg.hint);
           if (msg.shield) {
@@ -347,6 +583,38 @@
           this.toast(msg.message || '解锁新阶段啦！');
           TP.$('#stage-name').textContent = TP.stageName(this.profile.stage);
           this.renderPetCards();
+          this.loadProfile();
+          TP.$('#map-btn').classList.add('pulse');
+          window.setTimeout(() => TP.$('#map-btn').classList.remove('pulse'), 6000);
+          break;
+        case 'boss_start':
+          this.startBoss(msg);
+          break;
+        case 'boss_feedback':
+          if (typeof msg.hits === 'number') this.bossHits = msg.hits;
+          if (typeof msg.required === 'number') this.bossRequired = msg.required;
+          if (msg.hit) {
+            this.sound.combo(this.bossHits);
+            if (this.bossHits >= this.bossRequired) {
+              this.keyboard.setBossTarget(null);
+              TP.$('#boss-tip').textContent = 'Boss 睁开眼睛啦！';
+            } else {
+              this.bossIndex = Math.min(this.bossIndex + 1, this.bossLetters.length - 1);
+              this.updateBossPanel();
+            }
+          } else {
+            this.sound.miss();
+            this.bossHits = 0;
+            this.bossIndex = 0;
+            this.updateBossPanel();
+          }
+          if (msg.message) this.showHint(msg.message);
+          break;
+        case 'reward':
+          this.lastReward = msg.label || null;
+          this.sound.boss();
+          this.toast(msg.message || '获得新贴纸！');
+          this.scene.celebrate(performance.now());
           break;
         case 'summary':
           this.showSummary(msg);
@@ -360,10 +628,16 @@
     }
 
     showSummary(msg) {
+      window.clearTimeout(this.statePollTimer);
+      this.lastSummaryRound = msg.round_id;
       this.playing = false;
+      this.inBoss = false;
       this.roundEnding = true;
       this.roundStartAttempts = 0;
       window.clearTimeout(this.startTimer);
+      window.clearTimeout(this.waveEndTimer);
+      TP.$('#boss-panel').classList.add('hidden');
+      this.keyboard.setBossTarget(null);
       this.scene.finishRound();
       this.scene.sleepy();
       if (Array.isArray(msg.stickers)) {
@@ -377,13 +651,52 @@
       TP.$('#summary-letters').textContent = letters || '—';
       TP.$('#summary-message').textContent = msg.message || '今天也一起玩得很开心。';
       const improved = (msg.improved || []).map((k) => k.toUpperCase());
-      TP.$('#summary-sticker').textContent = improved.length
-        ? '变熟练的小字母：' + improved.join('、')
-        : '每个字母都在慢慢长大。';
+      const stickerLine = msg.boss_woken
+        ? (this.lastReward ? '叫醒 Boss 的奖励：' + this.lastReward + '，已经放进贴纸册。' : '叫醒 Boss 的奖励已经放进贴纸册。')
+        : (improved.length ? '变熟练的小字母：' + improved.join('、') : '每个字母都在慢慢长大。');
+      this.lastReward = null;
+      TP.$('#summary-sticker').textContent = stickerLine;
+      this.renderStageMap();
       TP.$('#summary-screen').classList.remove('hidden');
       this.sound.rainbow();
       this.roundStart = 0;
       this.wavePlan = null;
+    }
+
+    renderStageMap() {
+      const host = TP.$('#stage-map');
+      if (!host) return;
+      const stages = Array.isArray(this.stages) && this.stages.length ? this.stages : [
+        { number: 1, name: '小手找家', state: 'current', keys: ['f', 'j'] }
+      ];
+      host.textContent = '';
+      stages.forEach((st) => {
+        const node = document.createElement('div');
+        node.className = 'stage-node ' + (st.state || 'locked');
+        const orb = document.createElement('div');
+        orb.className = 'stage-orb';
+        orb.textContent = st.state === 'done' ? '★' : String(st.number);
+        const name = document.createElement('div');
+        name.className = 'stage-name';
+        name.textContent = st.name || TP.stageName(st.number);
+        const keys = document.createElement('div');
+        keys.className = 'stage-keys';
+        const ks = (st.keys || []).map((k) => k.toUpperCase()).join(' ');
+        keys.textContent = st.state === 'locked' ? '还没解锁' : (ks || '准备好了');
+        node.appendChild(orb);
+        node.appendChild(name);
+        node.appendChild(keys);
+        host.appendChild(node);
+      });
+      if (this.profile.stage === 5) {
+        const tip = document.createElement('div');
+        tip.className = 'stage-keys';
+        tip.style.gridColumn = '1 / -1';
+        tip.style.marginTop = '8px';
+        const weak = (this.profile.weak_keys || []).map((k) => k.toUpperCase()).join('、');
+        tip.textContent = '今天的专属冒险：多练练 ' + (weak || '刚认识的字母') + '。';
+        host.appendChild(tip);
+      }
     }
 
     openStickers() {
@@ -432,10 +745,15 @@
 
     loop() {
       const frame = (now) => {
+        this.scene.setBottomInset(this.keyboard.H + 26);
         this.scene.update(now);
         this.scene.draw(now);
+        this.keyboard.update(this.scene, this.combo);
+        if (this.inBoss) this.keyboard.draw(now);
+        else this.keyboard.draw(now);
         if (this.playing && this.roundStart) {
           TP.$('#round-timer').textContent = TP.formatTime(Date.now() - this.roundStart);
+          this.updateRoundProgress();
         }
         requestAnimationFrame(frame);
       };

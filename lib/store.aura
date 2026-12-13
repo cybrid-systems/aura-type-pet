@@ -244,6 +244,24 @@
       (store:json-save!)))
   #t)
 
+(define (store:round-boss! id woken)
+  (if (string=? (store:mode) "sqlite")
+    (db:run "UPDATE rounds SET boss_woken=?1 WHERE id=?2" (list (if woken 1 0) id))
+    (let ((state (store:json-state)))
+      (hash-set! state "rounds"
+        (map (lambda (r)
+               (if (= (hash-ref r "id" 0) id)
+                 (hash "id" id "profile_id" 1 "stage" (hash-ref r "stage" 1)
+                       "started_at_ms" (hash-ref r "started_at_ms" (util:now-ms))
+                       "ended_at_ms" (hash-ref r "ended_at_ms" (util:now-ms))
+                       "hits" (hash-ref r "hits" 0) "misses" (hash-ref r "misses" 0)
+                       "boss_woken" (if woken 1 0)
+                       "rule_version" (hash-ref r "rule_version" 0))
+                 r))
+             (store:json-array "rounds")))
+      (store:json-save!)))
+  #t)
+
 (define (store:rounds-summary)
   (if (string=? (store:mode) "sqlite")
     (let ((row (db:query-one

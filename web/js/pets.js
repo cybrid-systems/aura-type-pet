@@ -82,16 +82,16 @@
     if (stage < 3) return;
     ctx.fillStyle = '#ff8fb8';
     ctx.beginPath();
-    ctx.ellipse(0, -20, 46, 13, 0, 0, Math.PI * 2);
+    ctx.ellipse(0, 2, 42, 9, 0, 0, Math.PI * 2);
     ctx.fill();
     ctx.beginPath();
-    ctx.moveTo(24, -18);
-    ctx.quadraticCurveTo(46, 4, 34, 30);
-    ctx.quadraticCurveTo(24, 34, 16, 12);
+    ctx.moveTo(22, 4);
+    ctx.quadraticCurveTo(40, 18, 32, 36);
+    ctx.quadraticCurveTo(24, 36, 16, 22);
     ctx.closePath();
     ctx.fill();
     ctx.fillStyle = '#ffe3ef';
-    ctx.fillRect(24, -16, 8, 30);
+    ctx.fillRect(23, 4, 7, 26);
   }
 
   function glasses(ctx, stage, stickers) {

@@ -33,6 +33,8 @@
       this.stars = 0;
       this.shield = false;
       this.flashT = 0;
+      this.carnivalUntil = 0;
+      this.bottomInset = 220;
       this.onWaveDone = null;
       this.t = 0;
       for (let i = 0; i < 7; i++) {
@@ -65,6 +67,7 @@
     }
 
     setPet(pet) { this.pet = pet || 'dino'; }
+    setBottomInset(h) { this.bottomInset = Math.max(0, h || 0); }
     setStage(stage) { this.stage = Math.max(1, stage || 1); }
     setStickers(list) { this.stickers = Array.isArray(list) ? list : []; }
     setStars(n) { this.stars = n || 0; }
@@ -123,6 +126,11 @@
       }
       const size = Number(update.weak_key_size);
       if (isFinite(size)) this.sizeTarget = TP.clamp(size / 1.35, 0.85, 1.3);
+    }
+
+    carnival(now) {
+      this.carnivalUntil = now + 5000;
+      this.flashT = Math.max(this.flashT, 0.6);
     }
 
     celebrate(now) {
@@ -280,7 +288,8 @@
             b.x = TP.clamp(b.x, 0.12, 0.88);
           }
           if (!b.spawned) continue;
-          const fall = Math.max(1200, (b.data.fall_ms || 6000) / this.speedMul);
+          const carnival = now < this.carnivalUntil ? 1.45 : 1;
+          const fall = Math.max(1200, (b.data.fall_ms || 6000) / this.speedMul * carnival);
           const p = (now - b.spawnAt) / fall;
           b.y = -0.16 + p * 1.2;
           if (p >= 1.12) {
@@ -352,6 +361,22 @@
       this.drawBubbles(ctx, W, H, now);
       this.drawParticles(ctx);
       this.drawPet(ctx, W, H, now);
+      if (now < this.carnivalUntil) {
+        const k = TP.clamp((this.carnivalUntil - now) / 5000, 0, 1);
+        ctx.globalAlpha = 0.10 + k * 0.10;
+        const bands = ['#ffd6e8', '#ffe9b8', '#d9f7d0', '#c8ecff', '#e3d8ff'];
+        bands.forEach((col, i) => {
+          ctx.fillStyle = col;
+          ctx.fillRect(0, (i * H) / 5, W, H / 5);
+        });
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = 'rgba(255,255,255,0.7)';
+        for (let i = 0; i < 10; i++) {
+          const x = ((now / 14 + i * 137) % (W + 60)) - 30;
+          const y = (Math.sin(i * 1.7 + now / 500) * 0.5 + 0.5) * H * 0.8;
+          TP.drawStar(ctx, x, y, 6 + (i % 3) * 2, 5);
+        }
+      }
       if (this.flashT > 0) {
         ctx.fillStyle = 'rgba(255, 240, 170, ' + (this.flashT * 0.18) + ')';
         ctx.fillRect(0, 0, W, H);
@@ -551,9 +576,9 @@
     }
 
     drawPet(ctx, W, H, now) {
-      const size = Math.min(H * 0.26, 220) * (0.92 + this.stage * 0.035);
+      const size = Math.min(H * 0.24, 210) * (0.92 + this.stage * 0.035);
       const x = W * 0.5;
-      const y = H - Math.max(70, H * 0.1);
+      const y = H - Math.max(40, this.bottomInset);
       if (this.shield) {
         const r = size * 0.42;
         ctx.strokeStyle = 'rgba(143, 227, 196, 0.85)';

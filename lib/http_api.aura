@@ -139,6 +139,59 @@
 (define (http:evo-status req)
   (util:json-ok (evo:status)))
 
+(define (http:game-command req)
+  (let ((body (util:parse-body req)))
+    (if (not (hash? body))
+      (util:json-error "请求需要 JSON 对象")
+      (let ((type (hash-ref body "type" "")))
+        (cond
+          ((string=? type "round_start")
+           (util:json-ok (hash "messages" (list (game:start-round!)))))
+          ((string=? type "key_event")
+           (let* ((before (rules:version))
+                  (fb (game:handle-key! body))
+                  (msgs (if (hash? fb) (list fb) '())))
+             (if (not (= before (rules:version)))
+               (util:json-ok
+                 (hash "messages"
+                       (append msgs
+                         (list (evo:rule-update-payload
+                                 (hash-ref (evo:status) "plain_text" ""))))))
+               (util:json-ok (hash "messages" msgs)))))
+          ((string=? type "wave_end")
+           (let ((rid (hash-ref body "round_id" #f)))
+             (if (not rid)
+               (util:json-error "缺少 round_id")
+               (begin
+                 (evo:after-wave! rid)
+                 (let ((next (game:next-wave! rid)))
+                   (util:json-ok
+                     (hash "messages"
+                           (if (hash? next)
+                             (list next)
+                             (list (hash "type" "wave_done" "has_more" #f))))))))))
+          ((string=? type "round_end")
+           (let ((rid (hash-ref body "round_id" #f)))
+             (if (not rid)
+               (util:json-error "缺少 round_id")
+               (let ((boss (game:end-round! rid)))
+                 (evo:after-round! rid)
+                 (if (hash? boss)
+                   (util:json-ok (hash "messages" (list boss)))
+                   (util:json-error "找不到这一局"))))))
+          ((string=? type "boss_event")
+           (util:json-ok (hash "messages" (game:boss-event! body))))
+          (else (util:json-error "不认识的游戏命令")))))))
+
+(define (http:round-latest req)
+  (util:json-ok (game:latest-state)))
+
+(define (http:round-state req)
+  (let ((rid (http:query-int req "round_id" -1)))
+    (if (< rid 0)
+      (util:json-error "缺少 round_id")
+      (util:json-ok (game:state rid)))))
+
 (define (http:evo-log req)
   (let ((limit (util:clamp (http:query-int req "limit" 50) 1 500)))
     (util:json-ok
@@ -202,6 +255,9 @@
     (webhook:route! s "/api/rules" (list "GET") http:rules)
     (webhook:route! s "/api/evo/log" (list "GET") http:evo-log)
     (webhook:route! s "/api/evo/status" (list "GET") http:evo-status)
+    (webhook:route! s "/api/round/state" (list "GET") http:round-state)
+    (webhook:route! s "/api/round/latest" (list "GET") http:round-latest)
+    (webhook:route! s "/api/game/command" (list "POST") http:game-command (hash "public" #t))
     (webhook:route! s "/api/rules/rollback" (list "POST") http:rules-rollback (hash "public" #t))
     (webhook:route! s "/api/rules/apply" (list "POST") http:rules-apply (hash "public" #t))
     (webhook:route! s "/api/rules/validate" (list "POST") http:rules-validate (hash "public" #t))
