@@ -68,7 +68,7 @@
           ((string=? type "wave_end")
            (let* ((rid (hash-ref msg "round_id" #f)))
              (if rid (evo:after-wave! rid) #f)
-             (let ((next (if rid (game:next-wave! rid) #f)))
+             (let ((next (if rid (game:next-wave! rid (hash-ref msg "wave" #f)) #f)))
              (if (hash? next)
                (ws:send-json! conn next)
                (ws:send-json! conn (hash "type" "wave_done" "has_more" #f))))))

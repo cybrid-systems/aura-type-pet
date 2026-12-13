@@ -12,7 +12,7 @@
 (require "lib/store")
 (require "lib/evo/engine")
 
-(define WAVES-PER-ROUND 8)
+(define WAVES-PER-ROUND 14)
 (define GAME-SESSIONS (hash))
 (define GAME-SUMMARIES (hash))
 
@@ -192,20 +192,31 @@
     (game:note-seen! (game:session round-id) waves)
     (game:plan-message round-id 1 waves #t)))
 
-(define (game:next-wave! round-id)
-  (let ((s (game:session round-id)))
+(define (game:next-wave! round-id . expected-wave)
+  ; expected-wave 是客户端刚完成的波次;重复请求同一波时只回当前计划,
+  ; 不再推进,避免重试/网络重复导致跳波。
+  (let* ((s (game:session round-id))
+         (want (if (pair? expected-wave) (car expected-wave) #f)))
     (if (not (hash? s))
       #f
-      (let* ((next (+ (hash-ref s "wave" 1) 1))
+      (let* ((cur (hash-ref s "wave" 1))
              (stage (hash-ref s "stage" 1))
-             (keys (profile:keys))
-             (bubbles (game:generate-wave round-id next stage keys))
-             (has-more (< next WAVES-PER-ROUND)))
-        (hash-set! s "wave" next)
-        (hash-set! s "bubbles" bubbles)
-        (hash-set! s "shield" #f)
-        (game:note-seen! s bubbles)
-        (game:plan-message round-id next bubbles has-more)))))
+             (keys (profile:keys)))
+        (cond
+          ((>= cur WAVES-PER-ROUND)
+           (hash "type" "wave_done" "has_more" #f "round_id" round-id))
+          ((and want (not (equal? want cur)))
+           (game:plan-message round-id cur (hash-ref s "bubbles" '())
+                              (< cur WAVES-PER-ROUND)))
+          (else
+           (let* ((next (+ cur 1))
+                  (bubbles (game:generate-wave round-id next stage keys))
+                  (has-more (< next WAVES-PER-ROUND)))
+             (hash-set! s "wave" next)
+             (hash-set! s "bubbles" bubbles)
+             (hash-set! s "shield" #f)
+             (game:note-seen! s bubbles)
+             (game:plan-message round-id next bubbles has-more))))))))
 
 ;; ── 按键 ─────────────────────────────────────────────────────
 

@@ -30,9 +30,11 @@
       this.lastSpeed = null;
       this.petLock = 0;
       this.roundStartAttempts = 0;
-      this.minWaveMs = 10500;
+      this.minWaveMs = 700;
       this.waveStartedAt = 0;
       this.waveEndTimer = 0;
+      this.waveEndRetryTimer = 0;
+      this.waveEndRetries = 0;
       this.nextCarnival = 20;
       this.inBoss = false;
       this.boss = null;
@@ -250,6 +252,9 @@
       this.scene.setPet(this.profile.pet);
       TP.$('#star-count').textContent = '0';
       this.roundStartAttempts = 0;
+      window.clearTimeout(this.waveEndTimer);
+      window.clearTimeout(this.waveEndRetryTimer);
+      window.clearTimeout(this.statePollTimer);
       this.net.connect();
       this.tryStartRound();
     }
@@ -263,6 +268,7 @@
       this.playing = true;
       this.roundStartAttempts = 0;
       window.clearTimeout(this.startTimer);
+      window.clearTimeout(this.waveEndTimer);
       if (!this.roundStart) this.roundStart = Date.now();
       this.waveStartedAt = Date.now();
       this.scene.setStage(msg.stage || this.profile.stage || 1);
@@ -360,15 +366,29 @@
         this.endRound('time');
         return;
       }
-      if (wait > 0) this.showHint('小手真快，等下一波泡泡排好队～');
+      if (wait > 1200) this.showHint('小手真快，等下一波泡泡排好队～');
       this.waveEndTimer = window.setTimeout(() => {
         if (!this.playing || this.roundEnding) return;
         if (last) this.endRound('done');
         else {
-          this.command({ type: 'wave_end', round_id: this.roundId });
-          this.scheduleStatePoll(this.roundId, 2000);
+          this.command({ type: 'wave_end', round_id: this.roundId, wave: plan.wave });
+          this.scheduleStatePoll(this.roundId, 1400);
+          this.scheduleWaveRetry(plan.wave);
         }
       }, wait);
+    }
+
+    scheduleWaveRetry(wave) {
+      window.clearTimeout(this.waveEndRetryTimer);
+      if (this.waveEndRetries >= 2) return;
+      this.waveEndRetries += 1;
+      this.waveEndRetryTimer = window.setTimeout(() => {
+        if (!this.playing || this.roundEnding) return;
+        if (this.wavePlan && this.wavePlan.wave !== wave) return;
+        this.command({ type: 'wave_end', round_id: this.roundId, wave });
+        this.scheduleStatePoll(this.roundId, 800);
+        this.scheduleWaveRetry(wave);
+      }, 1600);
     }
 
     endRound(reason) {

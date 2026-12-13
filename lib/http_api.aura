@@ -173,7 +173,7 @@
                (util:json-error "缺少 round_id")
                (begin
                  (evo:after-wave! rid)
-                 (let ((next (game:next-wave! rid)))
+                 (let ((next (game:next-wave! rid (hash-ref body "wave" #f))))
                    (util:json-ok
                      (hash "messages"
                            (if (hash? next)
