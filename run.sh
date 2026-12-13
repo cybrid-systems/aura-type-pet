@@ -50,7 +50,7 @@ start_server() {
   local port="$1" db="$2" log="$3"
   TYPE_PET_HOST="$HOST" TYPE_PET_PORT="$port" TYPE_PET_DB="$db" \
     "$AURA_BIN" run --preset dev --grant network,ffi >"$log" 2>&1 &
-  echo $!
+  SERVER_PID=$!
 }
 
 wait_health() {
@@ -79,14 +79,22 @@ cmd_run() {
   local db="${TYPE_PET_DB:-$DATA_DIR/type-pet.sqlite}"
   mkdir -p "$(dirname "$db")"
   local log="tmp/run.log"
-  local pid
-  pid="$(start_server "$port" "$db" "$log")"
-  trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' INT TERM EXIT
-  wait_health "$port" "$pid" "$log"
+  start_server "$port" "$db" "$log"
+  cleanup_run() {
+    if [ -n "${SERVER_PID:-}" ]; then
+      kill "$SERVER_PID" 2>/dev/null || true
+      wait "$SERVER_PID" 2>/dev/null || true
+      SERVER_PID=""
+    fi
+  }
+  trap cleanup_run INT TERM EXIT
+  wait_health "$port" "$SERVER_PID" "$log"
   echo "泡泡宠物打字大冒险已启动：http://$HOST:$port/"
   echo "存档：$db"
   echo "按 Ctrl+C 结束。"
-  wait "$pid"
+  wait "$SERVER_PID" || true
+  SERVER_PID=""
+  trap - INT TERM EXIT
 }
 
 cmd_smoke() {
@@ -97,8 +105,8 @@ cmd_smoke() {
   local db="tmp/smoke-$$.sqlite"
   local log="tmp/smoke-$$.log"
   rm -f "$db" "$db"-wal "$db"-shm
-  local pid
-  pid="$(start_server "$port" "$db" "$log")"
+  start_server "$port" "$db" "$log"
+  local pid="$SERVER_PID"
   cleanup() {
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
