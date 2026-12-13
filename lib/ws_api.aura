@@ -67,7 +67,7 @@
              (if (hash? fb) (ws:send-json! conn fb) #f)))
           ((string=? type "wave_end")
            (let* ((rid (hash-ref msg "round_id" #f)))
-             (if rid (evo:after-wave! rid) #f)
+             (if rid (game:spawn-evo! (lambda () (evo:after-wave! rid))) #f)
              (let ((next (if rid (game:next-wave! rid (hash-ref msg "wave" #f)) #f)))
              (if (hash? next)
                (ws:send-json! conn next)
@@ -78,7 +78,7 @@
              (if (hash? boss)
                (begin
                  (ws:send-json! conn boss)
-                 (if rid (evo:after-round! rid) #f))
+                 (if rid (game:spawn-evo! (lambda () (evo:after-round! rid))) #f))
                (ws:error! conn "找不到这一局"))))
           ((string=? type "boss_event")
            (for-each (lambda (m) (ws:send-with-unlock! conn m))

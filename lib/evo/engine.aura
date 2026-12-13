@@ -28,6 +28,53 @@
 (define (evo:state) EVO-STATE)
 (define (evo:set! k v) (hash-set! EVO-STATE k v))
 
+;; 进化/热更新共享单进程状态;多个 HTTP/WS fiber 同时 rebind 会让
+;; Aura nightly 的 mutation boundary 进入不一致状态。用协作锁把
+;; 提案/回滚/重绑串行化。
+(define EVO-LOCK #f)
+(define EVO-BUSY (list 'evo-busy))
+(define EVO-QUEUE '())
+(define EVO-QUEUE-RUNNING #f)
+
+;; 所有进化/rebind 串行执行,但请求路径只入队。进化偶尔会卡在
+;; Aura mutation boundary,后台 worker 卡住时游戏仍继续用上一版规则。
+(define (evo:with-lock thunk)
+  (let loop ((waited 0))
+    (cond
+      ((not EVO-LOCK)
+       (set! EVO-LOCK #t)
+       (let ((ok #t) (res #f))
+         (try (set! res (thunk))
+              (catch (e) (set! ok #f) (set! res e)))
+         (set! EVO-LOCK #f)
+         (if ok res (error res))))
+      ((> waited 4000) EVO-BUSY)
+      (else (fiber:sleep 5) (loop (+ waited 5))))))
+
+(define (evo:worker-loop)
+  (if (null? EVO-QUEUE)
+      (set! EVO-QUEUE-RUNNING #f)
+      (let ((thunk (car EVO-QUEUE)))
+        (set! EVO-QUEUE (cdr EVO-QUEUE))
+        (try (thunk)
+             (catch (e)
+               (display "EVO worker skipped: ")
+               (display (format "~a" e))
+               (newline)))
+        (fiber:sleep 25)
+        (evo:worker-loop))))
+
+(define (evo:enqueue! thunk)
+  (if (> (length EVO-QUEUE) 200)
+      (set! EVO-QUEUE (list thunk))
+      (set! EVO-QUEUE (append EVO-QUEUE (list thunk))))
+  (if EVO-QUEUE-RUNNING
+      #t
+      (begin
+        (set! EVO-QUEUE-RUNNING #t)
+        (try (fiber:spawn (lambda () (evo:worker-loop))) (catch (e) #f))
+        #t)))
+
 (define (evo:init! store)
   (rules:init! store)
   (set! EVO-STATE
@@ -42,6 +89,7 @@
         "observing" (hash-ref EVO-STATE "observing" #f)
         "obs_count" (hash-ref EVO-STATE "obs-count" 0)
         "obs_version" (hash-ref EVO-STATE "obs-version" #f)
+        "queue" (length EVO-QUEUE)
         "plain_text" (hash-ref EVO-STATE "last-trigger" "")))
 
 (define (evo:max-version)
@@ -259,7 +307,7 @@
                   (hash "round_id" round-id))
         (hash "applied" #f "reason" "already-slowest")))))
 
-(define (evo:on-key-event! event)
+(define (evo:on-key-event-unlocked! event)
   ; 观察窗口：新规则之后命中率明显变差 → 自动回滚
   (if (hash-ref EVO-STATE "observing" #f)
     (let ((count (+ (hash-ref EVO-STATE "obs-count" 0) 1)))
@@ -285,10 +333,10 @@
           (evo:friendly-slowdown! (hash-ref event "round_id" #f)))
         #f))))
 
-(define (evo:after-wave! round-id)
+(define (evo:after-wave-unlocked! round-id)
   (evo:maybe-propose! "wave-end"))
 
-(define (evo:after-round! round-id)
+(define (evo:after-round-unlocked! round-id)
   (evo:maybe-propose! "round-end"))
 
 (define (evo:mark-window-rolled-back! target current)
@@ -319,14 +367,14 @@
               (hash "ok" #t "version" ver "old_version" current
                     "plain_text" plain "rules" (rules:current)))))))))
 
-(define (evo:rollback! reason)
+(define (evo:rollback-unlocked! reason)
   (let* ((current (rules:version))
          (prev (store:rule-previous current)))
     (evo:rollback-to! (if (hash? prev) (hash-ref prev "version" #f) #f) reason)))
 
 ;; 家长微调：重点字母 + 最高速度。先白名单，再影子回放，最后 rebind。
 ;; 返回 #{ok,version,rules} 或 #{ok:#f,error}；失败时不改设置、不改规则。
-(define (evo:apply-parent! focus-keys max-speed)
+(define (evo:apply-parent-unlocked! focus-keys max-speed)
   (let* ((p (profile:profile))
          (stage (hash-ref p "stage" 1))
          (rules (rules:current))
@@ -380,7 +428,7 @@
 
 ;; 实验入口（本地测试/家长面板）：跳过影子回放，但仍过白名单；
 ;; 生效后进入观察窗口，变差会自动回滚。
-(define (evo:force-apply! text reason)
+(define (evo:force-apply-unlocked! text reason)
   (let ((check (validate:text text)))
     (if (not (hash-ref check "ok" #f))
       (hash "ok" #f "error" (hash-ref check "error" "规则不合法"))
@@ -393,3 +441,26 @@
                   "rules" (rules:current) "sexpr" (rules:sexpr)
                   "plain_text" plain)
             (hash "ok" #f "error" (hash-ref res "error" "应用失败"))))))))
+
+;; 对外入口统一串行化(内部函数不再递归获取锁)。
+(define (evo:on-key-event! event)
+  (evo:with-lock (lambda () (evo:on-key-event-unlocked! event))))
+(define (evo:after-wave! round-id)
+  (evo:with-lock (lambda () (evo:after-wave-unlocked! round-id))))
+(define (evo:after-round! round-id)
+  (evo:with-lock (lambda () (evo:after-round-unlocked! round-id))))
+(define (evo:rollback! reason)
+  (let ((r (evo:with-lock (lambda () (evo:rollback-unlocked! reason)))))
+    (if (eq? r EVO-BUSY)
+        (hash "ok" #f "error" "规则正在更新，请稍后再试")
+        r)))
+(define (evo:apply-parent! focus-keys max-speed)
+  (let ((r (evo:with-lock (lambda () (evo:apply-parent-unlocked! focus-keys max-speed)))))
+    (if (eq? r EVO-BUSY)
+        (hash "ok" #f "error" "规则正在更新，请稍后再试")
+        r)))
+(define (evo:force-apply! text reason)
+  (let ((r (evo:with-lock (lambda () (evo:force-apply-unlocked! text reason)))))
+    (if (eq? r EVO-BUSY)
+        (hash "ok" #f "error" "规则正在更新，请稍后再试")
+        r)))

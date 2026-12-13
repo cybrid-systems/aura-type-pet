@@ -172,7 +172,7 @@
              (if (not rid)
                (util:json-error "缺少 round_id")
                (begin
-                 (evo:after-wave! rid)
+                 (game:spawn-evo! (lambda () (evo:after-wave! rid)))
                  (let ((next (game:next-wave! rid (hash-ref body "wave" #f))))
                    (util:json-ok
                      (hash "messages"
@@ -184,7 +184,7 @@
              (if (not rid)
                (util:json-error "缺少 round_id")
                (let ((boss (game:end-round! rid)))
-                 (evo:after-round! rid)
+                 (game:spawn-evo! (lambda () (evo:after-round! rid)))
                  (if (hash? boss)
                    (util:json-ok (hash "messages" (list boss)))
                    (util:json-error "找不到这一局"))))))

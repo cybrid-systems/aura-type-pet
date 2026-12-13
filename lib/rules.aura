@@ -49,25 +49,36 @@
   (set-code (string-append "(define rule:active-rule " expr ")\n"))
   (set! RULES-SEEDED #t))
 
-(define (rules:install! rules sexpr version decision parent)
-  (let* ((expr (render:rule-lambda rules sexpr version decision parent))
-         (res (try
-                (if RULES-SEEDED
-                  (mutate :rebind "rule:active-rule" expr
-                          (string-append "aura-type-pet:rule-v" (number->string version)))
-                  (begin (rules:seed-workspace! expr) #t))
-                (catch (e) e))))
+(define (rules:install-attempt! expr version)
+  (let ((res (try
+               (if RULES-SEEDED
+                 (mutate :rebind "rule:active-rule" expr
+                         (string-append "aura-type-pet:rule-v" (number->string version)))
+                 (begin (rules:seed-workspace! expr) #t))
+               (catch (e) e))))
     (if (not (eq? res #t))
-      (error (string-append "规则热更新失败（mutate:rebind）: " (format "~a" res)))
-      (begin
-        ; rebind 本身已经让新的 lambda 生效；重复 eval-current 在 nightly
-        ; 上会偶发损坏堆上的 pair，所以只在首次 set-code 时求值一次。
-        (let ((state (rule:active-rule)))
-          (if (not (= (hash-ref state "version" -1) version))
-            (error "规则热更新后版本没有生效")
+      (list #f (format "~a" res))
+      ; rebind 本身已经让新 lambda 生效；重复 eval-current 在 nightly
+      ; 上会偶发损坏堆上的 pair，所以只在首次 set-code 时求值一次。
+      (let ((state (rule:active-rule)))
+        (if (not (= (hash-ref state "version" -1) version))
+          (list #f "版本没有生效")
+          (begin
+            (set! RULES-LIVE state)
+            (list #t state)))))))
+
+(define (rules:install! rules sexpr version decision parent)
+  (let* ((expr (render:rule-lambda rules sexpr version decision parent)))
+    (let loop ((i 0) (last-err "mutate:rebind failed"))
+      (let ((r (rules:install-attempt! expr version)))
+        (if (car r)
+          (car (cdr r))
+          (if (< i 3)
             (begin
-              (set! RULES-LIVE state)
-              state)))))))
+              ; nightly 的 persist-reject 是瞬时的:拓扑已恢复,隔一会儿重试。
+              (fiber:sleep 120)
+              (loop (+ i 1) (car (cdr r))))
+            (error (string-append "规则热更新失败（mutate:rebind）: " last-err))))))))
 
 (define (rules:validate-text text)
   (validate:text text))

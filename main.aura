@@ -38,6 +38,7 @@
 (store:init! DB-PATH)
 (profile:init!)
 (evo:init! (hash))
+(game:set-evo-async! #t)
 
 ;; Aura 的 live workspace 刚被 set-code/eval-current 换过时，紧接着创建
 ;; webhook/websocket 的 atomic counter 偶尔会读到旧槽（nightly 的移动 GC

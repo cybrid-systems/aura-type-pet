@@ -237,6 +237,22 @@
           sent))
       (curriculum:normalize-target (hash-ref msg "expected" "")))))
 
+(define GAME-EVO-ASYNC #f)
+(define (game:set-evo-async! v) (set! GAME-EVO-ASYNC (if v #t #f)))
+
+(define (game:spawn-evo! thunk)
+  ; 服务进程里把进化放后台队列:rebind 偶尔会卡在 Aura mutation
+  ; boundary,绝不能占住按键/换波请求。测试脚本保持同步以便断言。
+  (if GAME-EVO-ASYNC
+      (evo:enqueue! (lambda ()
+                      (try (thunk)
+                           (catch (e)
+                             (display "EVO skipped: ")
+                             (display (format "~a" e))
+                             (newline)))))
+      (thunk))
+  #t)
+
 (define (game:handle-key! msg)
   (let* ((round-id (hash-ref msg "round_id" #f))
          (session (if round-id (game:session round-id) #f))
@@ -289,7 +305,7 @@
                             "rt_ms" rt)))
            (store:add-key-event! event)
            (profile:record-event! event)
-           (evo:on-key-event! event))
+           (game:spawn-evo! (lambda () (evo:on-key-event! event))))
          (hash "type" "feedback"
                "hit" hit
                "expected" expected

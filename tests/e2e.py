@@ -52,6 +52,12 @@ def next_plan(msgs, old):
     return old
 
 
+def wait_rules(port, cond, timeout=8):
+    r = E.wait_for(lambda: (lambda d: d if cond(d) else None)(E.get_rules(port)), timeout=timeout)
+    assert r, f"规则没有在 {timeout}s 内达到预期: {E.get_rules(port)}"
+    return r
+
+
 def log_texts(port, limit=60):
     data = E.get_json(port, f"/api/parent/evo-log?limit={limit}")
     return [x.get("plain_text", "") for x in data.get("log", [])]
@@ -67,7 +73,9 @@ def scenario_weak_g():
             for i in range(15):
                 E.send_key(port, rid, plan["bubbles"][i % len(plan["bubbles"])]["id"], "g", "h")
             plan = next_plan(E.wave_end(port, rid), plan)
-        after = E.get_rules(port)
+        after = wait_rules(port, lambda r: r["weak_key_boost"] > before["weak_key_boost"]
+                           and r["weak_key_size"] > before["weak_key_size"]
+                           and r["rules"]["speed"]["base"] < before["rules"]["speed"]["base"])
         profile = E.get_json(port, "/api/profile")
         weak = profile.get("weak_keys") or []
         assert "g" in weak, f"G 没有进入弱键: {weak}"
@@ -102,7 +110,7 @@ def scenario_confusion():
         assert pair is not None, f"没有识别 E/R 混淆: {pairs}"
         assert pair["count"] >= 3, f"E/R 混淆次数太少: {pair}"
         assert pair["trained"], f"E/R 没有进入特训: {pair}"
-        after = E.get_rules(port)
+        after = wait_rules(port, lambda r: r["rules"]["spawn-policy"]["confusion-pair-boost"] > before["rules"]["spawn-policy"]["confusion-pair-boost"])
         assert (after["rules"]["spawn-policy"]["confusion-pair-boost"] >
                 before["rules"]["spawn-policy"]["confusion-pair-boost"]), \
             "confusion-pair-boost 没有上升"
@@ -120,7 +128,7 @@ def scenario_too_easy():
             for i in range(18):
                 E.send_key(port, rid, plan["bubbles"][i % len(plan["bubbles"])]["id"], "f", "f")
             plan = next_plan(E.wave_end(port, rid), plan)
-        after = E.get_rules(port)
+        after = wait_rules(port, lambda r: r["rules"]["speed"]["base"] > before["rules"]["speed"]["base"])
         base0 = before["rules"]["speed"]["base"]
         base1 = after["rules"]["speed"]["base"]
         assert after["version"] > before["version"], "太轻松时规则版本没有前进"
@@ -137,10 +145,11 @@ def scenario_too_hard_shield():
         rid = plan["round_id"]
         b = plan["bubbles"][0]["id"]
         E.send_key(port, rid, b, "g", "h")
+        time.sleep(0.25)
         msgs = E.send_key(port, rid, b, "g", "h")
         fb = feedback_of(msgs)
         assert fb.get("shield") is True, f"连续按错 2 次没有护盾星: {fb}"
-        after = E.get_rules(port)
+        after = wait_rules(port, lambda r: r["rules"]["speed"]["base"] < before["rules"]["speed"]["base"])
         assert after["rules"]["speed"]["base"] < before["rules"]["speed"]["base"], \
             "连续按错后没有降速"
         assert any("护盾" in t for t in log_texts(port)), "日志没有护盾星说明"
@@ -176,6 +185,7 @@ def scenario_rollback():
         b = plan["bubbles"][0]["id"]
         for _ in range(24):
             E.send_key(port, rid, b, "f", "f")
+        E.wait_for(lambda: E.get_json(port, "/api/evo/status").get("queue", 0) == 0, timeout=10)
         v0 = E.get_rules(port)["version"]
         rules = E.get_rules(port)
         bad = rules["sexpr"].replace("base 0.35", "base 0.70")
@@ -188,7 +198,7 @@ def scenario_rollback():
             E.send_key(port, rid, b, "g", "h")
         final = E.wait_for(
             lambda: (lambda r: r if r["version"] == v0 and r["decision"] == "ROLLBACK" else None)(E.get_rules(port)),
-            timeout=6)
+            timeout=20)
         assert final, f"没有自动回滚到 v{v0}: {E.get_rules(port)}"
         assert any("退回" in t or "回滚" in t for t in log_texts(port)), "没有 ROLLBACK 日志"
         return f"坏规则 v{forced} 在观察窗口后自动回滚到 v{v0}，记录 ROLLBACK"

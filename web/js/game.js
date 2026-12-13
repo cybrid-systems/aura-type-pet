@@ -34,7 +34,9 @@
       this.waveStartedAt = 0;
       this.waveEndTimer = 0;
       this.waveEndRetryTimer = 0;
+      this.waveEndWaitTimer = 0;
       this.waveEndRetries = 0;
+      this.pendingKeys = 0;
       this.nextCarnival = 20;
       this.inBoss = false;
       this.boss = null;
@@ -254,7 +256,10 @@
       this.roundStartAttempts = 0;
       window.clearTimeout(this.waveEndTimer);
       window.clearTimeout(this.waveEndRetryTimer);
+      window.clearTimeout(this.waveEndWaitTimer);
       window.clearTimeout(this.statePollTimer);
+      this.waveEndRetries = 0;
+      this.pendingKeys = 0;
       this.net.connect();
       this.tryStartRound();
     }
@@ -269,6 +274,9 @@
       this.roundStartAttempts = 0;
       window.clearTimeout(this.startTimer);
       window.clearTimeout(this.waveEndTimer);
+      window.clearTimeout(this.waveEndRetryTimer);
+      window.clearTimeout(this.waveEndWaitTimer);
+      this.waveEndRetries = 0;
       if (!this.roundStart) this.roundStart = Date.now();
       this.waveStartedAt = Date.now();
       this.scene.setStage(msg.stage || this.profile.stage || 1);
@@ -368,14 +376,24 @@
       }
       if (wait > 1200) this.showHint('小手真快，等下一波泡泡排好队～');
       this.waveEndTimer = window.setTimeout(() => {
-        if (!this.playing || this.roundEnding) return;
-        if (last) this.endRound('done');
-        else {
-          this.command({ type: 'wave_end', round_id: this.roundId, wave: plan.wave });
-          this.scheduleStatePoll(this.roundId, 1400);
-          this.scheduleWaveRetry(plan.wave);
-        }
+        this.waitKeysThen(() => {
+          if (!this.playing || this.roundEnding) return;
+          if (last) this.endRound('done');
+          else {
+            this.command({ type: 'wave_end', round_id: this.roundId, wave: plan.wave });
+            this.scheduleStatePoll(this.roundId, 1400);
+            this.scheduleWaveRetry(plan.wave);
+          }
+        });
       }, wait);
+    }
+
+    waitKeysThen(fn, tries = 40) {
+      if (this.pendingKeys > 0 && tries > 0) {
+        this.waveEndWaitTimer = window.setTimeout(() => this.waitKeysThen(fn, tries - 1), 50);
+        return;
+      }
+      fn();
     }
 
     scheduleWaveRetry(wave) {
@@ -461,6 +479,7 @@
       if (!action) return;
       const wallNow = Date.now();
       const shown = bubbleShownAt(action.bubble, now);
+      this.pendingKeys += 1;
       this.command({
         type: 'key_event',
         round_id: this.roundId,
@@ -470,7 +489,7 @@
         shift: !!shift,
         shown_at_ms: shown,
         pressed_at_ms: wallNow
-      });
+      }).finally(() => { this.pendingKeys = Math.max(0, this.pendingKeys - 1); });
       this.scene.applyKey(action, now);
       if (!action.hit) {
         const label = action.expected === 'space' ? '空格' : action.expected.toUpperCase();
@@ -674,6 +693,9 @@
       this.roundStartAttempts = 0;
       window.clearTimeout(this.startTimer);
       window.clearTimeout(this.waveEndTimer);
+      window.clearTimeout(this.waveEndRetryTimer);
+      window.clearTimeout(this.waveEndWaitTimer);
+      this.waveEndRetries = 0;
       TP.$('#boss-panel').classList.add('hidden');
       this.keyboard.setBossTarget(null);
       this.scene.finishRound();
